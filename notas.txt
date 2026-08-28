@@ -32,3 +32,14 @@ Vantagens do mTLS para o projeto:
         varios tipos de ataque).
 
 fontes: https://www.cloudflare.com/pt-br/learning/access-management/what-is-mutual-tls/
+
+Como vai ser a aplicação:
+    . Um usuário em sua máquina inicia a aplicação via terminal
+    . O usuário pode ser um admin, criando uma sala na rede local que vai permitir que outros usuários entrem, ou 
+        entrar em uma sala.
+    . A sala tem as caracteristícas:
+        . Nome único na rede, senha de acesso, quantidade limite de usuários.
+    . Pra acessar a sala, o usuário vai precisar selecionar ela pelo nome, e acessar ela confirmando a senha
+        . Antes de realmente entrar na sala, o admin precisar confirmar o acesso do usuário
+    . A unicidade do usuário é baseada na máquina (talvez a credencial da máquina pra mTLS seja persistente na máquina)
+    . As conversas da sala duram somente 1 seção, entretanto, o admin pode decidir fazer um backup pra retormar a conversa
