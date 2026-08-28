@@ -43,3 +43,7 @@ Como vai ser a aplicação:
         . Antes de realmente entrar na sala, o admin precisar confirmar o acesso do usuário
     . A unicidade do usuário é baseada na máquina (talvez a credencial da máquina pra mTLS seja persistente na máquina)
     . As conversas da sala duram somente 1 seção, entretanto, o admin pode decidir fazer um backup pra retormar a conversa
+
+Como pode funcionar:
+    . Quando um usuário entra, um código de setup cria a credencial dele para o mTLS (que talvez venha a ser persistente).
+    . O usuário define um nome pra ele, e a máquina dele ganha um nome/código simples mas potencialmente único na rede
