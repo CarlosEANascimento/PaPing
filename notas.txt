@@ -1,0 +1,34 @@
+mTLS (mutual transport layer security) funciona com base na confiança mutua entre as máquina,
+mas parte do pressuposto que nenhum dispositivo na rede é confiável.
+
+O TLS funciona se baseando em uma dupla de chaves: 1 pública e 1 privada; de modo que, o que a
+chave pública criptografa, a chave privada pode descriptografar. Além disso, há o certificado TLS
+(tem como conteúdo: informações da máquina que o emitiu, a chave pública, e uma assinatura).
+
+Como funciona o TLS:
+    . Servidor conta com um certificado TLS e um par de chaves (1 pública, 1 privada).
+    . Cliente se conecta ao Servidor, e o Servidor apresenta ao Cliente o certificado TLS que
+        ele tem.
+    . O Cliente verifica o certificado do Servidor.
+    . Cliente e Servidor passam a se comunicar através de uma conexão criptografada.
+
+Já o mTLS:
+    . Servidor e cliente possuem 1 certificado TLS cada.
+    . O cliente se conecta ao servidor, e o Servidor apresenta ao cliente o seu certificado.
+    . O cliente verifica o certificado do servidor, e então, apresenta o seu certificado.
+    . O servidor verifica o certificado do cliente, e então garante o acesso.
+    . Cliente e Servidor passam a se comunicar através de uma conexão criptografada.
+
+    . Ademais: o par de chaves de cada máquina (pública e privada) são somente usadas para 
+        garantir que cada máquina seja quem diz ser (handshake). A criptografia da comunicação
+        é baseada em uma terceira chave temporária que é gerada no ato do handshake.
+
+Vantagens do mTLS para o projeto:
+    . Pensei em usar SSH (por ja ter usado para transferir dados de uma máquina para outra),
+        entretanto, não me apeteceu o fato do SSH ter tanto privilégio na máquina (problema
+        potencial em uma aplicação de conversa). E o mTLS cobre quase tudo que seria preciso na
+        aplicação sem ter tanto privilégio.
+    . mTLS garante trafego seguro e confiável em ambas as direções da conexão (além de evitar
+        varios tipos de ataque).
+
+fontes: https://www.cloudflare.com/pt-br/learning/access-management/what-is-mutual-tls/
