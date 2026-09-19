@@ -1,0 +1,49 @@
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+#include <functional>
+#include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
+#include <paping/net/tls_session.hpp>
+
+namespace paping::net {
+    class TlsClient {
+    public:
+        using ConnectedHandler = std::function<void(const PeerInfo&)>;
+        using DataReceivedHandler = std::function<void(const std::vector<std::uint8_t>&)>;
+        using HandshakeFailedHandler = std::function<void(const boost::system::error_code&, const boost::asio::ip::tcp::endpoint&)>;
+        using DisconnectedHandler = std::function<void()>;
+
+        TlsClient(boost::asio::io_context& io_ctx, boost::asio::ssl::context& ssl_ctx);
+        ~TlsClient();
+
+        void async_connect(const std::string& host, std::uint16_t port);
+        void disconnect();
+
+        void send(const void* data, std::size_t size);
+        void send(const std::string& message);
+
+        [[nodiscard]] bool is_connected() const { return is_connected_; }
+        [[nodiscard]] std::shared_ptr<TlsSession> session() const { return session_; }
+
+        void set_on_connected(ConnectedHandler cb) { on_connected_ = std::move(cb); }
+        void set_on_data_received(DataReceivedHandler cb) { on_data_received_ = std::move(cb); }
+        void set_on_handshake_failed(HandshakeFailedHandler cb) { on_handshake_failed_ = std::move(cb); }
+        void set_on_disconnected(DisconnectedHandler cb) { on_disconnected_ = std::move(cb); }
+
+    private:
+        boost::asio::io_context& io_ctx_;
+        boost::asio::ssl::context& ssl_ctx_;
+        boost::asio::ip::tcp::resolver resolver_;
+
+        std::shared_ptr<TlsSession> session_;
+        bool is_connected_{false};
+
+        ConnectedHandler on_connected_;
+        DataReceivedHandler on_data_received_;
+        HandshakeFailedHandler on_handshake_failed_;
+        DisconnectedHandler on_disconnected_;
+    };
+} // namespace paping::net
