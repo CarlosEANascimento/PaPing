@@ -1,0 +1,232 @@
+#include <paping/net/tls_session.hpp>
+
+#include <iostream>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+namespace paping::net {
+    TlsSession::TlsSession(boost::asio::ip::tcp::socket socket, boost::asio::ssl::context& ssl_ctx)
+        : stream_(std::move(socket), ssl_ctx) {
+        boost::system::error_code ec;
+        // Otimizacao: tcp::no_delay para latencia < 100ms
+        stream_.lowest_layer().set_option(boost::asio::ip::tcp::no_delay(true), ec);
+        remote_endpoint_ = stream_.lowest_layer().remote_endpoint(ec);
+    }
+
+    TlsSession::~TlsSession() {
+        close();
+    }
+
+    void TlsSession::extract_peer_info() {
+        peer_info_.ip = remote_endpoint_.address().to_string();
+        peer_info_.port = remote_endpoint_.port();
+
+        SSL* ssl = stream_.native_handle();
+        if (ssl != nullptr) {
+            X509* cert = SSL_get_peer_certificate(ssl);
+            if (cert != nullptr) {
+                char cn_buf[256] = {0};
+                int len = X509_NAME_get_text_by_NID(
+                    X509_get_subject_name(cert),
+                    NID_commonName,
+                    cn_buf,
+                    sizeof(cn_buf) - 1
+                );
+                if (len > 0) {
+                    peer_info_.common_name = std::string(cn_buf);
+                }
+                X509_free(cert);
+            }
+        }
+    }
+
+    void TlsSession::start_server_handshake() {
+        auto self = shared_from_this();
+        stream_.async_handshake(
+            boost::asio::ssl::stream_base::server,
+            [this, self](const boost::system::error_code& ec) {
+                if (!ec) {
+                    extract_peer_info();
+                    if (on_connected_) {
+                        on_connected_(peer_info_);
+                    }
+                    do_read_header();
+                } else {
+                    std::cerr << "[mTLS Intruder Blocked] Handshake rejeitado de "
+                            << remote_endpoint_.address().to_string() << ":"
+                            << remote_endpoint_.port() << " - Motivo: "
+                            << ec.message() << std::endl;
+                    if (on_handshake_failed_) {
+                        on_handshake_failed_(ec, remote_endpoint_);
+                    }
+                    close();
+                }
+            }
+        );
+    }
+
+    void TlsSession::start_client_handshake() {
+        auto self = shared_from_this();
+        stream_.async_handshake(
+            boost::asio::ssl::stream_base::client,
+            [this, self](const boost::system::error_code& ec) {
+                if (!ec) {
+                    extract_peer_info();
+                    if (on_connected_) {
+                        on_connected_(peer_info_);
+                    }
+                    do_read_header();
+                } else {
+                    if (on_handshake_failed_) {
+                        on_handshake_failed_(ec, remote_endpoint_);
+                    }
+                    close();
+                }
+            }
+        );
+    }
+
+    void TlsSession::do_read_header() {
+        auto self = shared_from_this();
+        boost::asio::async_read(
+            stream_,
+            boost::asio::buffer(&incoming_header_, sizeof(incoming_header_)),
+            [this, self](const boost::system::error_code& ec, std::size_t /*bytes_transferred*/) {
+                if (!ec) {
+                    std::uint32_t payload_size = paping::common::network_to_host32(incoming_header_);
+
+                    // Verificacao de integridade / saneamento contra estouro de buffer
+                    if (payload_size > MAX_PAYLOAD_SIZE) {
+                        std::cerr << "[mTLS Protocol Error] Payload corrompido ou excessivo ("
+                                << payload_size << " bytes). Abortando sessao." << std::endl;
+                        handle_error(boost::asio::error::message_size, "read_header_sanity");
+                        return;
+                    }
+
+                    if (payload_size == 0) {
+                        // Frame vazio valido
+                        if (on_data_) {
+                            on_data_(std::vector<std::uint8_t>{});
+                        }
+                        do_read_header();
+                    } else {
+                        do_read_body(payload_size);
+                    }
+                } else {
+                    handle_error(ec, "read_header");
+                }
+            }
+        );
+    }
+
+    void TlsSession::do_read_body(std::uint32_t body_length) {
+        auto self = shared_from_this();
+        read_buffer_.resize(body_length);
+
+        boost::asio::async_read(
+            stream_,
+            boost::asio::buffer(read_buffer_.data(), body_length),
+            [this, self](const boost::system::error_code& ec, std::size_t /*bytes_transferred*/) {
+                if (!ec) {
+                    if (on_data_) {
+                        on_data_(read_buffer_);
+                    }
+                    // Higiene de RAM estrita: zera o buffer apos entrega
+                    paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
+                    read_buffer_.clear();
+
+                    do_read_header();
+                } else {
+                    paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
+                    read_buffer_.clear();
+                    handle_error(ec, "read_body");
+                }
+            }
+        );
+    }
+
+    void TlsSession::send(const void* data, std::size_t size) {
+        if (is_closed_) return;
+
+        // Constrói o pacote com framing: [Header (4B)][Payload]
+        std::uint32_t net_size = paping::common::host_to_network32(static_cast<std::uint32_t>(size));
+        OutgoingPacket packet;
+        packet.buffer.resize(sizeof(net_size) + size);
+
+        std::memcpy(packet.buffer.data(), &net_size, sizeof(net_size));
+        if (size > 0 && data != nullptr) {
+            std::memcpy(packet.buffer.data() + sizeof(net_size), data, size);
+        }
+
+        auto self = shared_from_this();
+        boost::asio::post(
+            stream_.get_executor(),
+            [this, self, pkt = std::move(packet)]() mutable {
+                bool write_in_progress = !write_queue_.empty();
+                write_queue_.push_back(std::move(pkt));
+                if (!write_in_progress) {
+                    do_write();
+                }
+            }
+        );
+    }
+
+    void TlsSession::send(const std::string& message) {
+        send(message.data(), message.size());
+    }
+
+    void TlsSession::do_write() {
+        auto self = shared_from_this();
+        boost::asio::async_write(
+            stream_,
+            boost::asio::buffer(write_queue_.front().buffer),
+            [this, self](const boost::system::error_code& ec, std::size_t /*bytes_transferred*/) {
+                if (!ec) {
+                    // Higiene de RAM: zera o conteudo transmitido antes de desalocar
+                    paping::common::secure_memzero(
+                        write_queue_.front().buffer.data(),
+                        write_queue_.front().buffer.size()
+                    );
+                    write_queue_.pop_front();
+
+                    if (!write_queue_.empty()) {
+                        do_write();
+                    }
+                } else {
+                    handle_error(ec, "write");
+                }
+            }
+        );
+    }
+
+    void TlsSession::handle_error(const boost::system::error_code& ec, const char* /*context*/) {
+        if (ec != boost::asio::error::operation_aborted && !is_closed_) {
+            close();
+        }
+    }
+
+    void TlsSession::close() {
+        if (is_closed_) return;
+        is_closed_ = true;
+
+        boost::system::error_code ec;
+        // Tenta shutdown do TLS com seguranca
+        stream_.shutdown(ec);
+        stream_.lowest_layer().close(ec);
+
+        // Higiene final de buffers pendentes
+        for (auto& pkt : write_queue_) {
+            paping::common::secure_memzero(pkt.buffer.data(), pkt.buffer.size());
+        }
+        write_queue_.clear();
+
+        if (!read_buffer_.empty()) {
+            paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
+            read_buffer_.clear();
+        }
+
+        if (on_disconnected_) {
+            on_disconnected_();
+        }
+    }
+}
