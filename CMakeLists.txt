@@ -60,13 +60,46 @@ else()
     target_compile_options(paping_net PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+# Binario executavel principal
+add_executable(paping
+    src/main.cpp
+)
+
+target_link_libraries(paping
+    PRIVATE
+        paping_net
+)
+
+if(MSVC)
+    target_compile_options(paping PRIVATE /W4 /WX /permissive- /EHsc)
+else()
+    target_compile_options(paping PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 # módulos pra teste
 enable_testing()
 include(GoogleTest)
 
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND)
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/certs/ca.crt"
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_test_certs.py"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Gerando certificados de teste para mTLS..."
+    )
+    add_custom_target(generate_test_certs
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/certs/ca.crt"
+    )
+endif()
+
 add_executable(paping_tests
     tests/test_mtls_transport.cpp
 )
+
+if(TARGET generate_test_certs)
+    add_dependencies(paping_tests generate_test_certs)
+endif()
 
 target_link_libraries(paping_tests
     PRIVATE

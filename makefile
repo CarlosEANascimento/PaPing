@@ -72,6 +72,10 @@ run: build
 
 # Execucao dos testes
 test: build
+	@if [ ! -f "tests/fixtures/certs/ca.crt" ]; then \
+		echo "$(CYAN)==> Gerando certificados de teste...$(RESET)"; \
+		python3 scripts/generate_test_certs.py; \
+	fi
 	@echo "$(CYAN)==> [CTest] Executando testes...$(RESET)"
 	@ctest --test-dir $(BUILD_DIR) --output-on-failure -C $(BUILD_TYPE)
 
