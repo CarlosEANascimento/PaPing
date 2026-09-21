@@ -32,7 +32,6 @@ namespace paping::net {
     private:
         void do_accept();
 
-        boost::asio::io_context& io_ctx_;
         boost::asio::ssl::context& ssl_ctx_;
         boost::asio::ip::tcp::acceptor acceptor_;
 

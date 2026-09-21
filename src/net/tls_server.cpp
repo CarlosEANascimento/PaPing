@@ -4,8 +4,7 @@
 
 namespace paping::net {
     TlsServer::TlsServer(boost::asio::io_context& io_ctx, boost::asio::ssl::context& ssl_ctx, std::uint16_t port)
-        : io_ctx_(io_ctx),
-        ssl_ctx_(ssl_ctx),
+        : ssl_ctx_(ssl_ctx),
         acceptor_(io_ctx, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), port)) {
         boost::system::error_code ec;
         // Permite reutilizacao imediata de porta

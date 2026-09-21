@@ -30,8 +30,8 @@ namespace paping::common {
         if (ptr == nullptr || size == 0) return;
 
         #if defined(_WIN32)
-            SecureZeroMemory(prt, size);
-        #elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+            SecureZeroMemory(ptr, size);
+        #elif defined(__linux__)
             explicit_bzero(ptr, size);
         #else
             // caso tente apagar um dado que ainta está em uso
