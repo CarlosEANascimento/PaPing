@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <chrono>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <paping/net/tls_session.hpp>
@@ -19,7 +20,7 @@ namespace paping::net {
         TlsClient(boost::asio::io_context& io_ctx, boost::asio::ssl::context& ssl_ctx);
         ~TlsClient();
 
-        void async_connect(const std::string& host, std::uint16_t port);
+        void async_connect(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout = std::chrono::milliseconds(5000));
         void disconnect();
 
         void send(const void* data, std::size_t size);
@@ -37,6 +38,9 @@ namespace paping::net {
         boost::asio::io_context& io_ctx_;
         boost::asio::ssl::context& ssl_ctx_;
         boost::asio::ip::tcp::resolver resolver_;
+
+        boost::asio::steady_timer connect_timer_;
+        std::unique_ptr<boost::asio::ip::tcp::socket> connecting_socket_;
 
         std::shared_ptr<TlsSession> session_;
         bool is_connected_{false};

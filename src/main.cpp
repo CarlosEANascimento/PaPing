@@ -9,6 +9,7 @@
 #include <paping/net/tls_context_factory.hpp>
 #include <paping/net/tls_server.hpp>
 #include <paping/net/tls_client.hpp>
+#include <future>
 
 // Estrutura para rastrear peers conectados no servidor (broadcast)
 struct ConnectedPeer
@@ -334,11 +335,20 @@ static int run_client(const std::string &nickname, const std::string &host,
     std::atomic<bool> connected{false};
     std::atomic<bool> running{true};
 
+    std::promise<bool> conn_promise;
+    auto conn_future = conn_promise.get_future();
+    std::atomic<bool> promise_set{false};
+
     // --- Callback: conectado ao servidor com sucesso ---
     client.set_on_connected(
-        [&client, &connected, &nickname](const paping::net::PeerInfo &peer)
+        [&client, &connected, &nickname, &conn_promise, &promise_set](const paping::net::PeerInfo &peer)
         {
             connected.store(true);
+
+            if (!promise_set.exchange(true)) {
+                conn_promise.set_value(true);
+            }
+
             clear_current_line();
             std::cout << "[*] Conectado ao servidor (CN: "
                       << peer.common_name << ")" << std::endl;
@@ -358,9 +368,13 @@ static int run_client(const std::string &nickname, const std::string &host,
 
     // --- Callback: falha no handshake mTLS ---
     client.set_on_handshake_failed(
-        [&running, &io_ctx](const boost::system::error_code &ec,
+        [&running, &io_ctx, &conn_promise, &promise_set](const boost::system::error_code &ec,
                             const boost::asio::ip::tcp::endpoint &)
         {
+            if (!promise_set.exchange(true)) {
+                conn_promise.set_value(false);
+            }
+
             std::cerr << "[ERRO] Falha no handshake mTLS: "
                       << ec.message() << std::endl;
             running.store(false);
@@ -369,8 +383,12 @@ static int run_client(const std::string &nickname, const std::string &host,
 
     // --- Callback: desconectado do servidor ---
     client.set_on_disconnected(
-        [&running]()
+        [&running, &conn_promise, &promise_set]()
         {
+            if (!promise_set.exchange(true)) {
+                    conn_promise.set_value(false);
+            }
+
             if (running.load())
             {
                 display_message("[*] Desconectado do servidor.");
@@ -383,8 +401,20 @@ static int run_client(const std::string &nickname, const std::string &host,
     client.async_connect(host, port);
 
     // Thread para processamento de rede (io_context)
-    std::thread io_thread([&io_ctx]()
-                          { io_ctx.run(); });
+    std::thread io_thread([&io_ctx](){ io_ctx.run(); });
+
+    bool connection_ok = conn_future.get();
+
+    if (!connection_ok) {
+        client.disconnect();
+        io_ctx.stop();
+
+        if (io_thread.joinable()) {
+            io_thread.join();
+        }
+
+        return 1;
+    }
 
     // Loop de input do cliente (thread principal)
     std::string line;

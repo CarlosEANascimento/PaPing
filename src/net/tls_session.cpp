@@ -10,6 +10,7 @@ namespace paping::net {
         boost::system::error_code ec;
         // Otimizacao: tcp::no_delay para latencia < 100ms
         stream_.lowest_layer().set_option(boost::asio::ip::tcp::no_delay(true), ec);
+        stream_.lowest_layer().set_option(boost::asio::socket_base::keep_alive(true), ec);
         remote_endpoint_ = stream_.lowest_layer().remote_endpoint(ec);
     }
 
@@ -210,9 +211,17 @@ namespace paping::net {
         is_closed_ = true;
 
         boost::system::error_code ec;
-        // Tenta shutdown do TLS com seguranca
-        stream_.shutdown(ec);
-        stream_.lowest_layer().close(ec);
+        auto& socket = stream_.lowest_layer();
+
+        socket.cancel(ec);
+
+        if (socket.is_open()) {
+            socket.shutdown(
+                boost::asio::ip::tcp::socket::shutdown_both, ec
+            );
+
+            socket.close(ec);
+        }
 
         // Higiene final de buffers pendentes
         for (auto& pkt : write_queue_) {
