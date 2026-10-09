@@ -25,7 +25,6 @@ struct ConnectedPeer
 
 // === Helpers de terminal ===
 
-<<<<<<< Updated upstream
 // Retorna a hora atual formatada (HH:MM:SS)
 static std::string get_current_time()
 {
@@ -36,7 +35,6 @@ static std::string get_current_time()
     char buffer[20];
     std::strftime(buffer, sizeof(buffer), "%H:%M:%S", now_tm);
     return std::string(buffer);
-=======
 #ifdef _WIN32
 #include <windows.h>
 static void enable_ansi_support() {
@@ -66,7 +64,6 @@ static std::string process_escapes(const std::string& input) {
         }
     }
     return result;
->>>>>>> Stashed changes
 }
 
 // Limpa a linha atual do terminal
@@ -369,12 +366,9 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
         }
 
         // Formata e faz broadcast da mensagem do adm
-<<<<<<< Updated upstream
         std::string admin_formatted = "[" + admin_nick + "@Local] " + line;
         std::string public_formatted = "[" + admin_nick + "] " + line;
-=======
         std::string formatted = "[" + admin_nick + "] " + process_escapes(line);
->>>>>>> Stashed changes
         {
             std::lock_guard<std::mutex> lk(peers_mtx);
             for (auto &p : peers)
@@ -650,12 +644,9 @@ static int run_broadcaster(const std::filesystem::path& certs_dir)
         std::cerr << "[AVISO] Mensagem vazia." << std::endl;
         return 1;
     }
-<<<<<<< Updated upstream
 
-=======
     message = process_escapes(message);
     
->>>>>>> Stashed changes
     std::vector<std::string> ips;
     std::stringstream ss(ips_str);
     std::string token;
