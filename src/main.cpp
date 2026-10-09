@@ -25,6 +25,7 @@ struct ConnectedPeer
 
 // === Helpers de terminal ===
 
+<<<<<<< Updated upstream
 // Retorna a hora atual formatada (HH:MM:SS)
 static std::string get_current_time()
 {
@@ -35,6 +36,37 @@ static std::string get_current_time()
     char buffer[20];
     std::strftime(buffer, sizeof(buffer), "%H:%M:%S", now_tm);
     return std::string(buffer);
+=======
+#ifdef _WIN32
+#include <windows.h>
+static void enable_ansi_support() {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut == INVALID_HANDLE_VALUE) return;
+    DWORD dwMode = 0;
+    if (!GetConsoleMode(hOut, &dwMode)) return;
+    dwMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    SetConsoleMode(hOut, dwMode);
+}
+#else
+static void enable_ansi_support() {}
+#endif
+
+// Processa \n, \t e \e para permitir envio de codigo multi-linha via input
+static std::string process_escapes(const std::string& input) {
+    std::string result;
+    for (size_t i = 0; i < input.length(); ++i) {
+        if (input[i] == '\\' && i + 1 < input.length()) {
+            if (input[i+1] == 'n') { result += '\n'; ++i; }
+            else if (input[i+1] == 't') { result += '\t'; ++i; }
+            else if (input[i+1] == 'e') { result += '\033'; ++i; }
+            else if (input[i+1] == '\\') { result += '\\'; ++i; }
+            else { result += input[i]; }
+        } else {
+            result += input[i];
+        }
+    }
+    return result;
+>>>>>>> Stashed changes
 }
 
 // Limpa a linha atual do terminal
@@ -337,8 +369,12 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
         }
 
         // Formata e faz broadcast da mensagem do adm
+<<<<<<< Updated upstream
         std::string admin_formatted = "[" + admin_nick + "@Local] " + line;
         std::string public_formatted = "[" + admin_nick + "] " + line;
+=======
+        std::string formatted = "[" + admin_nick + "] " + process_escapes(line);
+>>>>>>> Stashed changes
         {
             std::lock_guard<std::mutex> lk(peers_mtx);
             for (auto &p : peers)
@@ -513,7 +549,7 @@ static int run_client(const std::string &nickname, const std::string &host,
         }
         if (connected.load())
         {
-            client.send(line);
+            client.send(process_escapes(line));
         }
         std::cout << "> " << std::flush;
     }
@@ -614,7 +650,12 @@ static int run_broadcaster(const std::filesystem::path& certs_dir)
         std::cerr << "[AVISO] Mensagem vazia." << std::endl;
         return 1;
     }
+<<<<<<< Updated upstream
 
+=======
+    message = process_escapes(message);
+    
+>>>>>>> Stashed changes
     std::vector<std::string> ips;
     std::stringstream ss(ips_str);
     std::string token;
@@ -648,6 +689,8 @@ static int run_broadcaster(const std::filesystem::path& certs_dir)
 // === MAIN — Menu interativo ===
 int main(int argc, char *argv[])
 {
+    enable_ansi_support();
+    
     std::cout << "========================================" << std::endl;
     std::cout << "   PaPing v0.1.0 - Comunicacao mTLS LAN " << std::endl;
     std::cout << "========================================" << std::endl;
