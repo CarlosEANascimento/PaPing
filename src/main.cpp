@@ -10,6 +10,7 @@
 #include <paping/net/tls_server.hpp>
 #include <paping/net/tls_client.hpp>
 #include <future>
+#include <sstream>
 
 // Estrutura para rastrear peers conectados no servidor (broadcast)
 struct ConnectedPeer
@@ -446,6 +447,111 @@ static int run_client(const std::string &nickname, const std::string &host,
     return 0;
 }
 
+// === MODO BROADCASTER — dispara para multiplos IPs ===
+static void broadcast_to_ip(const std::string& ip, std::uint16_t port, const std::string& message, const std::filesystem::path& certs_dir, std::mutex& print_mtx) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig client_cfg{
+        certs_dir / "ca.crt",
+        certs_dir / "client.crt",
+        certs_dir / "client.key",
+        std::nullopt};
+        
+    auto ssl_ctx = paping::net::TlsContextFactory::create_client_context(client_cfg);
+    paping::net::TlsClient client(io_ctx, ssl_ctx);
+    
+    std::promise<bool> conn_promise;
+    auto conn_future = conn_promise.get_future();
+    std::atomic<bool> promise_set{false};
+    
+    client.set_on_connected([&](const paping::net::PeerInfo& /*peer*/) {
+        if (!promise_set.exchange(true)) {
+            conn_promise.set_value(true);
+        }
+    });
+    
+    client.set_on_handshake_failed([&](const boost::system::error_code& /*ec*/, const boost::asio::ip::tcp::endpoint&) {
+        if (!promise_set.exchange(true)) {
+            conn_promise.set_value(false);
+        }
+    });
+    
+    client.set_on_disconnected([&]() {
+        if (!promise_set.exchange(true)) {
+            conn_promise.set_value(false);
+        }
+    });
+
+    client.async_connect(ip, port, std::chrono::milliseconds(3000));
+    
+    std::thread io_thread([&io_ctx](){ io_ctx.run(); });
+    
+    bool ok = false;
+    try {
+        ok = conn_future.get();
+    } catch (...) {}
+    
+    if (ok) {
+        client.send("Broadcaster");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        client.send(message);
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        
+        {
+            std::lock_guard<std::mutex> lk(print_mtx);
+            std::cout << "[OK] Mensagem enviada para " << ip << ":" << port << std::endl;
+        }
+    } else {
+        std::lock_guard<std::mutex> lk(print_mtx);
+        std::cout << "[FALHA] Nao foi possivel conectar a " << ip << ":" << port << std::endl;
+    }
+    
+    client.disconnect();
+    io_ctx.stop();
+    if (io_thread.joinable()) io_thread.join();
+}
+
+static int run_broadcaster(const std::filesystem::path& certs_dir) {
+    std::string ips_str = read_input("IPs alvo (separados por virgula): ");
+    if (ips_str.empty()) {
+        std::cerr << "[AVISO] Lista de IPs vazia." << std::endl;
+        return 1;
+    }
+    std::uint16_t port = read_port("Porta alvo", 8443);
+    std::string message = read_input("Mensagem de broadcast: ");
+    if (message.empty()) {
+        std::cerr << "[AVISO] Mensagem vazia." << std::endl;
+        return 1;
+    }
+    
+    std::vector<std::string> ips;
+    std::stringstream ss(ips_str);
+    std::string token;
+    while(std::getline(ss, token, ',')) {
+        token.erase(0, token.find_first_not_of(" \t\r\n"));
+        token.erase(token.find_last_not_of(" \t\r\n") + 1);
+        if (!token.empty()) ips.push_back(token);
+    }
+    
+    std::cout << "\n[*] Iniciando disparo LAN para " << ips.size() << " IPs..." << std::endl;
+    
+    std::vector<std::thread> threads;
+    std::mutex print_mtx;
+    
+    for (const auto& ip : ips) {
+        threads.emplace_back([ip, port, message, certs_dir, &print_mtx]() {
+            broadcast_to_ip(ip, port, message, certs_dir, print_mtx);
+        });
+    }
+    
+    for (auto& t : threads) {
+        if (t.joinable()) t.join();
+    }
+    
+    std::cout << "[*] Disparo concluido." << std::endl;
+    return 0;
+}
+
 // === MAIN — Menu interativo ===
 int main(int argc, char *argv[])
 {
@@ -476,10 +582,17 @@ int main(int argc, char *argv[])
                           << "        Inicia o servidor mTLS" << std::endl;
                 std::cout << "  paping --client <host> [porta]"
                           << " Conecta ao servidor" << std::endl;
+                std::cout << "  paping --broadcast"
+                          << "             Dispara mensagens em lote" << std::endl;
                 std::cout << "  paping"
                           << "                         Menu interativo"
                           << std::endl;
                 return 0;
+            }
+
+            if (mode == "--broadcast")
+            {
+                return run_broadcaster(certs_dir);
             }
 
             if (mode == "--server")
@@ -548,6 +661,7 @@ int main(int argc, char *argv[])
         std::cout << std::endl;
         std::cout << "  [1] Iniciar Servidor (Admin)" << std::endl;
         std::cout << "  [2] Conectar a um Servidor" << std::endl;
+        std::cout << "  [3] Disparar Avisos em Lote (Broadcast LAN)" << std::endl;
         std::cout << "  [0] Sair" << std::endl;
         std::cout << std::endl;
 
@@ -591,6 +705,11 @@ int main(int argc, char *argv[])
             std::uint16_t port = read_port("Porta", 8443);
 
             return run_client(nick, host, port, certs_dir);
+        }
+
+        if (choice == "3")
+        {
+            return run_broadcaster(certs_dir);
         }
 
         if (choice == "0" || choice.empty())
