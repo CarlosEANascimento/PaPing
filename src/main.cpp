@@ -463,13 +463,13 @@ static void broadcast_to_ip(const std::string& ip, std::uint16_t port, const std
     auto conn_future = conn_promise.get_future();
     std::atomic<bool> promise_set{false};
     
-    client.set_on_connected([&](const paping::net::PeerInfo& peer) {
+    client.set_on_connected([&](const paping::net::PeerInfo& /*peer*/) {
         if (!promise_set.exchange(true)) {
             conn_promise.set_value(true);
         }
     });
     
-    client.set_on_handshake_failed([&](const boost::system::error_code& ec, const boost::asio::ip::tcp::endpoint&) {
+    client.set_on_handshake_failed([&](const boost::system::error_code& /*ec*/, const boost::asio::ip::tcp::endpoint&) {
         if (!promise_set.exchange(true)) {
             conn_promise.set_value(false);
         }
