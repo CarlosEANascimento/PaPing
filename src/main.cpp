@@ -35,6 +35,8 @@ static std::string get_current_time()
     char buffer[20];
     std::strftime(buffer, sizeof(buffer), "%H:%M:%S", now_tm);
     return std::string(buffer);
+}
+
 #ifdef _WIN32
 #include <windows.h>
 static void enable_ansi_support() {
