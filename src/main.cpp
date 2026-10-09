@@ -1,16 +1,18 @@
-#include <iostream>
-#include <string>
-#include <vector>
-#include <thread>
-#include <mutex>
-#include <atomic>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <future>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <paping/net/tls_client.hpp>
 #include <paping/net/tls_context_factory.hpp>
 #include <paping/net/tls_server.hpp>
-#include <paping/net/tls_client.hpp>
-#include <future>
-#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
 
 // Estrutura para rastrear peers conectados no servidor (broadcast)
 struct ConnectedPeer
@@ -18,9 +20,22 @@ struct ConnectedPeer
     std::shared_ptr<paping::net::TlsSession> session;
     std::string nickname;
     bool nickname_received{false};
+    std::string ip;
 };
 
 // === Helpers de terminal ===
+
+// Retorna a hora atual formatada (HH:MM:SS)
+static std::string get_current_time()
+{
+    auto now = std::chrono::system_clock::now();
+    std::time_t now_c = std::chrono::system_clock::to_time_t(now);
+    std::tm *now_tm = std::localtime(&now_c);
+
+    char buffer[20];
+    std::strftime(buffer, sizeof(buffer), "%H:%M:%S", now_tm);
+    return std::string(buffer);
+}
 
 // Limpa a linha atual do terminal
 static void clear_current_line()
@@ -32,7 +47,24 @@ static void clear_current_line()
 static void display_message(const std::string &message)
 {
     clear_current_line();
-    std::cout << message << std::endl;
+    std::string msg = message;
+    bool is_own = false;
+
+    // Identifica se a mensagem é do próprio cliente pelo byte inicial
+    if (!msg.empty() && msg[0] == '\x01')
+    {
+        is_own = true;
+        msg = msg.substr(1);
+    }
+
+    if (is_own)
+    {
+        std::cout << "> [" << get_current_time() << "] " << msg << std::endl;
+    }
+    else
+    {
+        std::cout << "[" << get_current_time() << "] " << msg << std::endl;
+    }
     std::cout << "> " << std::flush;
 }
 
@@ -90,23 +122,22 @@ static std::uint16_t read_port(const std::string &prompt,
     catch (...)
     {
     }
-    std::cout << "[AVISO] Porta invalida. Usando padrao: "
-              << default_port << std::endl;
+    std::cout << "[AVISO] Porta invalida. Usando padrao: " << default_port
+              << std::endl;
     return default_port;
 }
 
 // === MODO SERVIDOR — chat com broadcast ===
 static int run_server(const std::string &admin_nick, std::uint16_t port,
                       std::size_t max_users,
-                      const std::filesystem::path &certs_dir)
+                      const std::filesystem::path &certs_dir,
+                      const std::string &quick_msg)
 {
     boost::asio::io_context io_ctx;
 
-    paping::net::TlsConfig server_cfg{
-        certs_dir / "ca.crt",
-        certs_dir / "server.crt",
-        certs_dir / "server.key",
-        std::nullopt};
+    paping::net::TlsConfig server_cfg{certs_dir / "ca.crt",
+                                      certs_dir / "server.crt",
+                                      certs_dir / "server.key", std::nullopt};
 
     auto ssl_ctx =
         paping::net::TlsContextFactory::create_server_context(server_cfg);
@@ -118,8 +149,9 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
 
     // --- Callback: novo peer conectado (apos handshake mTLS) ---
     server.set_on_peer_connected(
-        [&peers_mtx, &peers, max_users](std::shared_ptr<paping::net::TlsSession> session,
-                                        const paping::net::PeerInfo &peer)
+        [&peers_mtx, &peers,
+         max_users](std::shared_ptr<paping::net::TlsSession> session,
+                    const paping::net::PeerInfo &peer)
         {
             bool room_full = false;
             {
@@ -130,7 +162,7 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                 }
                 else
                 {
-                    peers.push_back({session, "", false});
+                    peers.push_back({session, "", false, peer.ip});
                 }
             }
             if (room_full)
@@ -139,9 +171,8 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                 return;
             }
             display_message("[Sistema] Nova conexao de " + peer.ip + ":" +
-                            std::to_string(peer.port) +
-                            " (CN: " + peer.common_name +
-                            "). Aguardando nickname...");
+                            std::to_string(peer.port) + " (CN: " +
+                            peer.common_name + "). Aguardando nickname...");
         });
 
     // --- Callback: dados recebidos de um peer ---
@@ -169,8 +200,7 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                 it->nickname = msg;
                 it->nickname_received = true;
 
-                std::string join_msg =
-                    "[Sistema] " + msg + " entrou na sala.";
+                std::string join_msg = "[Sistema] " + msg + " entrou na sala.";
                 display_message(join_msg);
 
                 // Broadcast para os demais
@@ -185,15 +215,26 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
             else
             {
                 // Mensagem de chat normal
-                std::string formatted = "[" + it->nickname + "] " + msg;
-                display_message(formatted);
+                std::string admin_formatted =
+                    "[" + it->nickname + "@" + it->ip + "] " + msg;
+                display_message(admin_formatted); // Admin vê o IP
 
-                // Broadcast para os demais
+                std::string public_formatted = "[" + it->nickname + "] " + msg;
+
+                // Broadcast para todos
                 for (auto &p : peers)
                 {
-                    if (p.nickname_received && p.session != session)
+                    if (p.nickname_received)
                     {
-                        p.session->send(formatted);
+                        if (p.session == session)
+                        {
+                            // Envia com o byte \x01 para o remetente identificar que é dele
+                            p.session->send("\x01" + public_formatted);
+                        }
+                        else
+                        {
+                            p.session->send(public_formatted);
+                        }
                     }
                 }
             }
@@ -238,8 +279,7 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
             }
             if (!nick.empty())
             {
-                std::string leave_msg =
-                    "[Sistema] " + nick + " saiu da sala.";
+                std::string leave_msg = "[Sistema] " + nick + " saiu da sala.";
                 display_message(leave_msg);
                 for (auto &s : others)
                 {
@@ -264,12 +304,31 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
 
     // Loop de input do adm (thread principal)
     std::string line;
+    auto last_quick_msg_time =
+        std::chrono::steady_clock::now() - std::chrono::seconds(10);
+
     while (running.load() && std::getline(std::cin, line))
     {
+        // Apaga a linha que acabou de ser digitada para evitar duplicidade na tela
+        std::cout << "\033[1A\r\033[K" << std::flush;
+
         if (line.empty())
         {
-            std::cout << "> " << std::flush;
-            continue;
+            if (quick_msg.empty())
+            {
+                std::cout << "> " << std::flush;
+                continue;
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_quick_msg_time < std::chrono::milliseconds(500))
+            {
+                std::cout << "> " << std::flush;
+                continue; // Bloqueia o spam de segurar Enter
+            }
+            last_quick_msg_time = now;
+
+            line = quick_msg;
         }
         if (line == "/sair")
         {
@@ -278,18 +337,20 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
         }
 
         // Formata e faz broadcast da mensagem do adm
-        std::string formatted = "[" + admin_nick + "] " + line;
+        std::string admin_formatted = "[" + admin_nick + "@Local] " + line;
+        std::string public_formatted = "[" + admin_nick + "] " + line;
         {
             std::lock_guard<std::mutex> lk(peers_mtx);
             for (auto &p : peers)
             {
                 if (p.nickname_received)
                 {
-                    p.session->send(formatted);
+                    p.session->send(public_formatted);
                 }
             }
         }
-        std::cout << "> " << std::flush;
+        // Exibe localmente para o admin ver o timestamp e a msg automatica
+        display_message("\x01" + admin_formatted);
     }
 
     std::cout << "\n[*] Encerrando servidor..." << std::endl;
@@ -320,15 +381,14 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
 // === MODO CLIENTE — conecta ao servidor e entra no chat ===
 static int run_client(const std::string &nickname, const std::string &host,
                       std::uint16_t port,
-                      const std::filesystem::path &certs_dir)
+                      const std::filesystem::path &certs_dir,
+                      const std::string &quick_msg)
 {
     boost::asio::io_context io_ctx;
 
-    paping::net::TlsConfig client_cfg{
-        certs_dir / "ca.crt",
-        certs_dir / "client.crt",
-        certs_dir / "client.key",
-        std::nullopt};
+    paping::net::TlsConfig client_cfg{certs_dir / "ca.crt",
+                                      certs_dir / "client.crt",
+                                      certs_dir / "client.key", std::nullopt};
 
     auto ssl_ctx =
         paping::net::TlsContextFactory::create_client_context(client_cfg);
@@ -372,7 +432,8 @@ static int run_client(const std::string &nickname, const std::string &host,
         [&running, &io_ctx, &conn_promise, &promise_set](const boost::system::error_code &ec,
                             const boost::asio::ip::tcp::endpoint &)
         {
-            if (!promise_set.exchange(true)) {
+            if (!promise_set.exchange(true))
+            {
                 conn_promise.set_value(false);
             }
 
@@ -419,12 +480,31 @@ static int run_client(const std::string &nickname, const std::string &host,
 
     // Loop de input do cliente (thread principal)
     std::string line;
+    auto last_quick_msg_time =
+        std::chrono::steady_clock::now() - std::chrono::seconds(10);
+
     while (running.load() && std::getline(std::cin, line))
     {
+        // Apaga a linha que acabou de ser digitada para evitar duplicidade na tela
+        std::cout << "\033[1A\r\033[K" << std::flush;
+
         if (line.empty())
         {
-            std::cout << "> " << std::flush;
-            continue;
+            if (quick_msg.empty())
+            {
+                std::cout << "> " << std::flush;
+                continue;
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_quick_msg_time < std::chrono::milliseconds(500))
+            {
+                std::cout << "> " << std::flush;
+                continue; // Bloqueia o spam de segurar Enter
+            }
+            last_quick_msg_time = now;
+
+            line = quick_msg;
         }
         if (line == "/sair")
         {
@@ -448,106 +528,119 @@ static int run_client(const std::string &nickname, const std::string &host,
 }
 
 // === MODO BROADCASTER — dispara para multiplos IPs ===
-static void broadcast_to_ip(const std::string& ip, std::uint16_t port, const std::string& message, const std::filesystem::path& certs_dir, std::mutex& print_mtx) {
+static void broadcast_to_ip(const std::string& ip, std::uint16_t port, const std::string& message, const std::filesystem::path& certs_dir, std::mutex& print_mtx)
+{
     boost::asio::io_context io_ctx;
     paping::net::TlsConfig client_cfg{
         certs_dir / "ca.crt",
         certs_dir / "client.crt",
         certs_dir / "client.key",
         std::nullopt};
-        
+
     auto ssl_ctx = paping::net::TlsContextFactory::create_client_context(client_cfg);
     paping::net::TlsClient client(io_ctx, ssl_ctx);
-    
+
     std::promise<bool> conn_promise;
     auto conn_future = conn_promise.get_future();
     std::atomic<bool> promise_set{false};
-    
-    client.set_on_connected([&](const paping::net::PeerInfo& /*peer*/) {
+
+    client.set_on_connected([&](const paping::net::PeerInfo& /*peer*/)
+                            {
         if (!promise_set.exchange(true)) {
             conn_promise.set_value(true);
-        }
-    });
-    
-    client.set_on_handshake_failed([&](const boost::system::error_code& /*ec*/, const boost::asio::ip::tcp::endpoint&) {
+        } });
+
+    client.set_on_handshake_failed([&](const boost::system::error_code& /*ec*/, const boost::asio::ip::tcp::endpoint&)
+                                   {
         if (!promise_set.exchange(true)) {
             conn_promise.set_value(false);
-        }
-    });
-    
-    client.set_on_disconnected([&]() {
+        } });
+
+    client.set_on_disconnected([&]()
+                               {
         if (!promise_set.exchange(true)) {
             conn_promise.set_value(false);
-        }
-    });
+        } });
 
     client.async_connect(ip, port, std::chrono::milliseconds(3000));
-    
+
     std::thread io_thread([&io_ctx](){ io_ctx.run(); });
-    
+
     bool ok = false;
-    try {
+    try
+    {
         ok = conn_future.get();
-    } catch (...) {}
-    
-    if (ok) {
+    }
+    catch (...)
+    {
+    }
+
+    if (ok)
+    {
         client.send("Broadcaster");
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         client.send(message);
-        
+
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        
+
         {
             std::lock_guard<std::mutex> lk(print_mtx);
             std::cout << "[OK] Mensagem enviada para " << ip << ":" << port << std::endl;
         }
-    } else {
+    }
+    else
+    {
         std::lock_guard<std::mutex> lk(print_mtx);
         std::cout << "[FALHA] Nao foi possivel conectar a " << ip << ":" << port << std::endl;
     }
-    
+
     client.disconnect();
     io_ctx.stop();
     if (io_thread.joinable()) io_thread.join();
 }
 
-static int run_broadcaster(const std::filesystem::path& certs_dir) {
+static int run_broadcaster(const std::filesystem::path& certs_dir)
+{
     std::string ips_str = read_input("IPs alvo (separados por virgula): ");
-    if (ips_str.empty()) {
+    if (ips_str.empty())
+    {
         std::cerr << "[AVISO] Lista de IPs vazia." << std::endl;
         return 1;
     }
     std::uint16_t port = read_port("Porta alvo", 8443);
     std::string message = read_input("Mensagem de broadcast: ");
-    if (message.empty()) {
+    if (message.empty())
+    {
         std::cerr << "[AVISO] Mensagem vazia." << std::endl;
         return 1;
     }
-    
+
     std::vector<std::string> ips;
     std::stringstream ss(ips_str);
     std::string token;
-    while(std::getline(ss, token, ',')) {
+    while(std::getline(ss, token, ','))
+    {
         token.erase(0, token.find_first_not_of(" \t\r\n"));
         token.erase(token.find_last_not_of(" \t\r\n") + 1);
         if (!token.empty()) ips.push_back(token);
     }
-    
+
     std::cout << "\n[*] Iniciando disparo LAN para " << ips.size() << " IPs..." << std::endl;
-    
+
     std::vector<std::thread> threads;
     std::mutex print_mtx;
-    
-    for (const auto& ip : ips) {
-        threads.emplace_back([ip, port, message, certs_dir, &print_mtx]() {
-            broadcast_to_ip(ip, port, message, certs_dir, print_mtx);
-        });
+
+    for (const auto& ip : ips)
+    {
+        threads.emplace_back([ip, port, message, certs_dir, &print_mtx]()
+                             { broadcast_to_ip(ip, port, message, certs_dir, print_mtx); });
     }
-    
-    for (auto& t : threads) {
+
+    for (auto& t : threads)
+    {
         if (t.joinable()) t.join();
     }
-    
+
     std::cout << "[*] Disparo concluido." << std::endl;
     return 0;
 }
@@ -610,6 +703,8 @@ int main(int argc, char *argv[])
                 if (nick.empty())
                     nick = "Admin";
 
+                std::string quick_msg = read_input("Mensagem rapida (Enter vazio): ");
+
                 std::string max_str = read_input("Max usuarios", "10");
                 std::size_t max_users = 10;
                 try
@@ -624,7 +719,7 @@ int main(int argc, char *argv[])
                 {
                 }
 
-                return run_server(nick, port, max_users, certs_dir);
+                return run_server(nick, port, max_users, certs_dir, quick_msg);
             }
 
             if (mode == "--client")
@@ -650,7 +745,9 @@ int main(int argc, char *argv[])
                 if (nick.empty())
                     nick = "Usuario";
 
-                return run_client(nick, host, port, certs_dir);
+                std::string quick_msg = read_input("Mensagem rapida (Enter vazio): ");
+
+                return run_client(nick, host, port, certs_dir, quick_msg);
             }
 
             std::cerr << "[ERRO] Opcao desconhecida: " << mode << std::endl;
@@ -673,6 +770,8 @@ int main(int argc, char *argv[])
             if (nick.empty())
                 nick = "Admin";
 
+            std::string quick_msg = read_input("Mensagem rapida (Enter vazio): ");
+
             std::uint16_t port = read_port("Porta", 8443);
 
             std::string max_str = read_input("Max usuarios", "10");
@@ -689,7 +788,7 @@ int main(int argc, char *argv[])
             {
             }
 
-            return run_server(nick, port, max_users, certs_dir);
+            return run_server(nick, port, max_users, certs_dir, quick_msg);
         }
 
         if (choice == "2")
@@ -698,13 +797,15 @@ int main(int argc, char *argv[])
             if (nick.empty())
                 nick = "Usuario";
 
+            std::string quick_msg = read_input("Mensagem rapida (Enter vazio): ");
+
             std::string host = read_input("IP do servidor: ");
             if (host.empty())
                 host = "127.0.0.1";
 
             std::uint16_t port = read_port("Porta", 8443);
 
-            return run_client(nick, host, port, certs_dir);
+            return run_client(nick, host, port, certs_dir, quick_msg);
         }
 
         if (choice == "3")
