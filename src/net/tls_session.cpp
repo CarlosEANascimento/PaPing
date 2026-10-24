@@ -88,11 +88,13 @@ namespace paping::net {
     }
 
     void TlsSession::do_read_header() {
+        if (is_closed_) return;
         auto self = shared_from_this();
         boost::asio::async_read(
             stream_,
             boost::asio::buffer(&incoming_header_, sizeof(incoming_header_)),
             [this, self](const boost::system::error_code& ec, std::size_t /*bytes_transferred*/) {
+                if (is_closed_) return;
                 if (!ec) {
                     std::uint32_t payload_size = paping::common::network_to_host32(incoming_header_);
 
@@ -109,7 +111,9 @@ namespace paping::net {
                         if (on_data_) {
                             on_data_(std::vector<std::uint8_t>{});
                         }
-                        do_read_header();
+                        if (!is_closed_) {
+                            do_read_header();
+                        }
                     } else {
                         do_read_body(payload_size);
                     }
@@ -121,6 +125,7 @@ namespace paping::net {
     }
 
     void TlsSession::do_read_body(std::uint32_t body_length) {
+        if (is_closed_) return;
         auto self = shared_from_this();
         read_buffer_.resize(body_length);
 
@@ -128,31 +133,45 @@ namespace paping::net {
             stream_,
             boost::asio::buffer(read_buffer_.data(), body_length),
             [this, self](const boost::system::error_code& ec, std::size_t /*bytes_transferred*/) {
+                if (is_closed_) return;
                 if (!ec) {
                     if (on_data_) {
                         on_data_(read_buffer_);
                     }
-                    // Higiene de RAM estrita: zera o buffer apos entrega
-                    paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
-                    read_buffer_.clear();
+                    if (!read_buffer_.empty()) {
+                        // Higiene de RAM estrita: zera o buffer apos entrega
+                        paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
+                        read_buffer_.clear();
+                    }
 
-                    do_read_header();
+                    if (!is_closed_) {
+                        do_read_header();
+                    }
                 } else {
-                    paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
-                    read_buffer_.clear();
+                    if (!read_buffer_.empty()) {
+                        paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
+                        read_buffer_.clear();
+                    }
                     handle_error(ec, "read_body");
                 }
             }
         );
     }
 
-    void TlsSession::send(const void* data, std::size_t size) {
-        if (is_closed_) return;
+    void TlsSession::enqueue_packet(const void* data, std::size_t size, bool close_after, WriteCompleteCallback on_complete) {
+        if (is_closed_) {
+            if (on_complete) {
+                on_complete(boost::asio::error::operation_aborted);
+            }
+            return;
+        }
 
         // Constrói o pacote com framing: [Header (4B)][Payload]
         std::uint32_t net_size = paping::common::host_to_network32(static_cast<std::uint32_t>(size));
         OutgoingPacket packet;
         packet.buffer.resize(sizeof(net_size) + size);
+        packet.close_after = close_after;
+        packet.on_complete = std::move(on_complete);
 
         std::memcpy(packet.buffer.data(), &net_size, sizeof(net_size));
         if (size > 0 && data != nullptr) {
@@ -163,6 +182,13 @@ namespace paping::net {
         boost::asio::post(
             stream_.get_executor(),
             [this, self, pkt = std::move(packet)]() mutable {
+                if (is_closed_) {
+                    paping::common::secure_memzero(pkt.buffer.data(), pkt.buffer.size());
+                    if (pkt.on_complete) {
+                        pkt.on_complete(boost::asio::error::operation_aborted);
+                    }
+                    return;
+                }
                 bool write_in_progress = !write_queue_.empty();
                 write_queue_.push_back(std::move(pkt));
                 if (!write_in_progress) {
@@ -172,17 +198,40 @@ namespace paping::net {
         );
     }
 
+    void TlsSession::send(const void* data, std::size_t size) {
+        enqueue_packet(data, size, false, {});
+    }
+
     void TlsSession::send(const std::string& message) {
         send(message.data(), message.size());
     }
 
+    void TlsSession::send_with_callback(const void* data, std::size_t size, WriteCompleteCallback on_complete) {
+        enqueue_packet(data, size, false, std::move(on_complete));
+    }
+
+    void TlsSession::send_and_close(const void* data, std::size_t size) {
+        enqueue_packet(data, size, true, {});
+    }
+
+    void TlsSession::send_and_close(const std::string& message) {
+        send_and_close(message.data(), message.size());
+    }
+
     void TlsSession::do_write() {
+        if (is_closed_ || write_queue_.empty()) return;
         auto self = shared_from_this();
         boost::asio::async_write(
             stream_,
             boost::asio::buffer(write_queue_.front().buffer),
             [this, self](const boost::system::error_code& ec, std::size_t /*bytes_transferred*/) {
-                if (!ec) {
+                if (write_queue_.empty()) {
+                    return;
+                }
+                if (!ec && !is_closed_) {
+                    bool should_close = write_queue_.front().close_after;
+                    auto completion_cb = std::move(write_queue_.front().on_complete);
+
                     // Higiene de RAM: zera o conteudo transmitido antes de desalocar
                     paping::common::secure_memzero(
                         write_queue_.front().buffer.data(),
@@ -190,11 +239,32 @@ namespace paping::net {
                     );
                     write_queue_.pop_front();
 
-                    if (!write_queue_.empty()) {
+                    if (should_close) {
+                        if (completion_cb) {
+                            completion_cb(ec);
+                        }
+                        close();
+                        return;
+                    }
+
+                    if (!is_closed_ && !write_queue_.empty()) {
                         do_write();
                     }
+
+                    if (completion_cb) {
+                        completion_cb(ec);
+                    }
                 } else {
+                    auto completion_cb = std::move(write_queue_.front().on_complete);
+                    paping::common::secure_memzero(
+                        write_queue_.front().buffer.data(),
+                        write_queue_.front().buffer.size()
+                    );
+                    write_queue_.pop_front();
                     handle_error(ec, "write");
+                    if (completion_cb) {
+                        completion_cb(ec ? ec : boost::asio::error::operation_aborted);
+                    }
                 }
             }
         );

@@ -17,7 +17,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(Threads REQUIRED)
 find_package(Boost REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(GTest CONFIG REQUIRED)
+find_package(GTest REQUIRED)
 
 # compatibilidade
 if (NOT TARGET Boost::headers AND TARGET Boost::boost)
@@ -31,6 +31,7 @@ add_library(paping_net STATIC
     src/net/tls_session.cpp
     src/net/tls_server.cpp
     src/net/tls_client.cpp
+    src/net/file_transfer.cpp
 )
 
 target_include_directories(paping_net

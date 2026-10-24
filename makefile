@@ -39,13 +39,15 @@ configure:
 	@echo "$(CYAN)==> [CMake] Configurando projeto ($(BUILD_TYPE))...$(RESET)"
 	@echo "    SO: $(HOST_OS)"
 	@echo "    Toolchain vcpkg: $(VCPKG_TOOLCHAIN)"
-	@if [ ! -f "$(VCPKG_TOOLCHAIN)" ]; then \
-		echo "$(YELLOW)[AVISO] Arquivo de toolchain do vcpkg nao encontrado em: $(VCPKG_TOOLCHAIN)$(RESET)"; \
-		echo "$(YELLOW)        Defina VCPKG_ROOT se o vcpkg estiver em outro diretorio.$(RESET)"; \
+	@if [ -f "$(VCPKG_TOOLCHAIN)" ]; then \
+		cmake -B $(BUILD_DIR) -S . \
+			-DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+			-DCMAKE_TOOLCHAIN_FILE="$(VCPKG_TOOLCHAIN)"; \
+	else \
+		echo "$(YELLOW)[AVISO] vcpkg nao encontrado em $(VCPKG_TOOLCHAIN). Usando pacotes do sistema.$(RESET)"; \
+		cmake -B $(BUILD_DIR) -S . \
+			-DCMAKE_BUILD_TYPE=$(BUILD_TYPE); \
 	fi
-	cmake -B $(BUILD_DIR) -S . \
-		-DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
-		-DCMAKE_TOOLCHAIN_FILE="$(VCPKG_TOOLCHAIN)"
 
 # Garante que o CMakeCache.txt existe antes de compilar
 $(BUILD_DIR)/CMakeCache.txt:

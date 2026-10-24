@@ -7,6 +7,7 @@
 #include <iostream>
 #include <mutex>
 #include <sstream>
+#include <paping/net/file_transfer.hpp>
 #include <paping/net/tls_client.hpp>
 #include <paping/net/tls_context_factory.hpp>
 #include <paping/net/tls_server.hpp>
@@ -21,6 +22,7 @@ struct ConnectedPeer
     std::string nickname;
     bool nickname_received{false};
     std::string ip;
+    std::shared_ptr<paping::net::FileReceiver> file_receiver;
 };
 
 // === Helpers de terminal ===
@@ -193,7 +195,22 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                 }
                 else
                 {
-                    peers.push_back({session, "", false, peer.ip});
+                    auto receiver = std::make_shared<paping::net::FileReceiver>("received_files");
+                    receiver->set_on_file_completed(
+                        [session](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
+                        {
+                            std::string msg = "[Sistema] Arquivo recebido e salvo em '" +
+                                              saved_path.string() + "' (" +
+                                              std::to_string(total_bytes) + " bytes).";
+                            display_message(msg);
+                            session->send(msg);
+                        });
+                    receiver->set_on_file_error(
+                        [](const std::string &err_msg)
+                        {
+                            display_message(err_msg);
+                        });
+                    peers.push_back({session, "", false, peer.ip, std::move(receiver)});
                 }
             }
             if (room_full)
@@ -208,66 +225,82 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
 
     // --- Callback: dados recebidos de um peer ---
     // A primeira mensagem de cada peer é o nick.
-    // As mensagens seguintes são texto (broadcast).
+    // As mensagens seguintes são texto (broadcast) ou frames binarios de arquivo.
     server.set_on_data_received(
         [&peers_mtx, &peers](std::shared_ptr<paping::net::TlsSession> session,
                              const std::vector<std::uint8_t> &data)
         {
-            std::string msg(data.begin(), data.end());
-
-            std::lock_guard<std::mutex> lk(peers_mtx);
-            auto it = std::find_if(peers.begin(), peers.end(),
-                                   [&session](const ConnectedPeer &p)
-                                   {
-                                       return p.session == session;
-                                   });
-
-            if (it == peers.end())
-                return;
-
-            if (!it->nickname_received)
+            std::shared_ptr<paping::net::FileReceiver> peer_receiver;
             {
-                // Nickname do peer
-                it->nickname = msg;
-                it->nickname_received = true;
+                std::lock_guard<std::mutex> lk(peers_mtx);
+                auto it = std::find_if(peers.begin(), peers.end(),
+                                       [&session](const ConnectedPeer &p)
+                                       {
+                                           return p.session == session;
+                                       });
 
-                std::string join_msg = "[Sistema] " + msg + " entrou na sala.";
-                display_message(join_msg);
+                if (it == peers.end())
+                    return;
 
-                // Broadcast para os demais
-                for (auto &p : peers)
+                if (paping::net::is_file_protocol_frame(data))
                 {
-                    if (p.nickname_received && p.session != session)
+                    peer_receiver = it->file_receiver;
+                }
+                else
+                {
+                    std::string msg(data.begin(), data.end());
+
+                    if (!it->nickname_received)
                     {
-                        p.session->send(join_msg);
+                        // Nickname do peer
+                        it->nickname = msg;
+                        it->nickname_received = true;
+
+                        std::string join_msg = "[Sistema] " + msg + " entrou na sala.";
+                        display_message(join_msg);
+
+                        // Broadcast para os demais
+                        for (auto &p : peers)
+                        {
+                            if (p.nickname_received && p.session != session)
+                            {
+                                p.session->send(join_msg);
+                            }
+                        }
                     }
+                    else
+                    {
+                        // Mensagem de chat normal
+                        std::string admin_formatted =
+                            "[" + it->nickname + "@" + it->ip + "] " + msg;
+                        display_message(admin_formatted); // Admin vê o IP
+
+                        std::string public_formatted = "[" + it->nickname + "] " + msg;
+
+                        // Broadcast para todos
+                        for (auto &p : peers)
+                        {
+                            if (p.nickname_received)
+                            {
+                                if (p.session == session)
+                                {
+                                    // Envia com o byte \x01 para o remetente identificar que é dele
+                                    p.session->send("\x01" + public_formatted);
+                                }
+                                else
+                                {
+                                    p.session->send(public_formatted);
+                                }
+                            }
+                        }
+                    }
+                    return;
                 }
             }
-            else
+
+            if (peer_receiver)
             {
-                // Mensagem de chat normal
-                std::string admin_formatted =
-                    "[" + it->nickname + "@" + it->ip + "] " + msg;
-                display_message(admin_formatted); // Admin vê o IP
-
-                std::string public_formatted = "[" + it->nickname + "] " + msg;
-
-                // Broadcast para todos
-                for (auto &p : peers)
-                {
-                    if (p.nickname_received)
-                    {
-                        if (p.session == session)
-                        {
-                            // Envia com o byte \x01 para o remetente identificar que é dele
-                            p.session->send("\x01" + public_formatted);
-                        }
-                        else
-                        {
-                            p.session->send(public_formatted);
-                        }
-                    }
-                }
+                peer_receiver->handle_frame(session, data);
             }
         });
 
@@ -325,7 +358,7 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
     std::cout << "[*] Servidor ativo na porta " << server.local_port()
               << " (max " << max_users << " usuarios)" << std::endl;
     std::cout << "[*] Seu nickname: " << admin_nick << std::endl;
-    std::cout << "[*] Digite mensagens. /sair para encerrar."
+    std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, ou /sair para encerrar."
               << std::endl;
     std::cout << "> " << std::flush;
 
@@ -365,6 +398,60 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
         {
             running.store(false);
             break;
+        }
+        if (line == "/send" || line.rfind("/send ", 0) == 0)
+        {
+            std::string raw_path = (line.size() > 6) ? line.substr(6) : "";
+            raw_path.erase(0, raw_path.find_first_not_of(" \t\"'"));
+            if (!raw_path.empty())
+                raw_path.erase(raw_path.find_last_not_of(" \t\"'") + 1);
+
+            if (raw_path.empty())
+            {
+                display_message("[AVISO] Uso: /send <caminho_do_arquivo>");
+                continue;
+            }
+
+            std::vector<std::shared_ptr<paping::net::TlsSession>> target_sessions;
+            {
+                std::lock_guard<std::mutex> lk(peers_mtx);
+                for (auto &p : peers)
+                {
+                    if (p.nickname_received)
+                    {
+                        target_sessions.push_back(p.session);
+                    }
+                }
+            }
+
+            if (target_sessions.empty())
+            {
+                display_message("[AVISO] Nenhum usuario conectado para receber o arquivo.");
+                continue;
+            }
+
+            for (auto &s : target_sessions)
+            {
+                std::string err;
+                if (!paping::net::async_send_file(
+                        s, raw_path, err,
+                        [](bool ok, const std::string &detail)
+                        {
+                            if (ok)
+                            {
+                                display_message("[Sistema] Arquivo '" + detail + "' enviado com sucesso.");
+                            }
+                            else
+                            {
+                                display_message("[ERRO] " + detail);
+                            }
+                        }))
+                {
+                    display_message("[ERRO] " + err);
+                    break;
+                }
+            }
+            continue;
         }
 
         // Formata e faz broadcast da mensagem do adm
@@ -428,6 +515,21 @@ static int run_client(const std::string &nickname, const std::string &host,
     std::atomic<bool> connected{false};
     std::atomic<bool> running{true};
 
+    paping::net::FileReceiver file_receiver("received_files");
+    file_receiver.set_on_file_completed(
+        [](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
+        {
+            display_message("[Sistema] Arquivo recebido e salvo em '" +
+                            saved_path.string() + "' (" +
+                            std::to_string(total_bytes) + " bytes).");
+        });
+    file_receiver.set_on_file_error(
+        [&running](const std::string &err_msg)
+        {
+            display_message(err_msg);
+            running.store(false);
+        });
+
     std::promise<bool> conn_promise;
     auto conn_future = conn_promise.get_future();
     std::atomic<bool> promise_set{false};
@@ -445,7 +547,7 @@ static int run_client(const std::string &nickname, const std::string &host,
             clear_current_line();
             std::cout << "[*] Conectado ao servidor (CN: "
                       << peer.common_name << ")" << std::endl;
-            std::cout << "[*] Digite mensagens. /sair para encerrar."
+            std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, ou /sair para encerrar."
                       << std::endl;
             std::cout << "> " << std::flush;
             client.send(nickname);
@@ -453,8 +555,13 @@ static int run_client(const std::string &nickname, const std::string &host,
 
     // --- Callback: dados recebidos do servidor ---
     client.set_on_data_received(
-        [](const std::vector<std::uint8_t> &data)
+        [&client, &file_receiver](const std::vector<std::uint8_t> &data)
         {
+            if (paping::net::is_file_protocol_frame(data))
+            {
+                file_receiver.handle_frame(client.session(), data);
+                return;
+            }
             std::string msg(data.begin(), data.end());
             display_message(msg);
         });
@@ -542,6 +649,41 @@ static int run_client(const std::string &nickname, const std::string &host,
         {
             running.store(false);
             break;
+        }
+        if (line == "/send" || line.rfind("/send ", 0) == 0)
+        {
+            std::string raw_path = (line.size() > 6) ? line.substr(6) : "";
+            raw_path.erase(0, raw_path.find_first_not_of(" \t\"'"));
+            if (!raw_path.empty())
+                raw_path.erase(raw_path.find_last_not_of(" \t\"'") + 1);
+
+            if (raw_path.empty())
+            {
+                display_message("[AVISO] Uso: /send <caminho_do_arquivo>");
+                continue;
+            }
+
+            if (connected.load() && client.session())
+            {
+                std::string err;
+                if (!paping::net::async_send_file(
+                        client.session(), raw_path, err,
+                        [](bool ok, const std::string &detail)
+                        {
+                            if (ok)
+                            {
+                                display_message("[Sistema] Arquivo '" + detail + "' enviado pelo tunel mTLS.");
+                            }
+                            else
+                            {
+                                display_message("[ERRO] " + detail);
+                            }
+                        }))
+                {
+                    display_message("[ERRO] " + err);
+                }
+            }
+            continue;
         }
         if (connected.load())
         {

@@ -1,0 +1,63 @@
+{
+  "tests": 9,
+  "name": "AllTests",
+  "testsuites": [
+    {
+      "name": "MemoryHygieneTest",
+      "tests": 1,
+      "testsuite": [
+        {
+          "name": "SecureMemzeroAndBufferCleaning",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 77
+        }
+      ]
+    },
+    {
+      "name": "MtlsTransportTest",
+      "tests": 8,
+      "testsuite": [
+        {
+          "name": "Test_Handshake_Success",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 94
+        },
+        {
+          "name": "Test_Intruder_Rejected_No_Cert",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 146
+        },
+        {
+          "name": "Test_Intruder_Rejected_Rogue_CA",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 188
+        },
+        {
+          "name": "Test_Corrupted_Payload",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 229
+        },
+        {
+          "name": "Test_Server_Listener_Survivability",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 274
+        },
+        {
+          "name": "Test_FileTransfer_HappyPath_BinaryIntegrity",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 331
+        },
+        {
+          "name": "Test_FileTransfer_SadPath_DiskFull_PreCheck",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 415
+        },
+        {
+          "name": "Test_FileTransfer_SadPath_DiskFull_MidTransferLimit",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 520
+        }
+      ]
+    }
+  ]
+}

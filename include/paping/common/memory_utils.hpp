@@ -98,6 +98,22 @@ namespace paping::common {
     };
 
     /**
+     * @brief Converte uint16_t para Network Byte Order (Big Endian)
+     */
+    inline std::uint16_t host_to_network16(std::uint16_t val) noexcept {
+        if constexpr (std::endian::native == std::endian::big) {
+            return val;
+        } else {
+            return static_cast<std::uint16_t>(((val & 0xFF00U) >> 8) |
+                                              ((val & 0x00FFU) << 8));
+        }
+    }
+
+    inline std::uint16_t network_to_host16(std::uint16_t val) noexcept {
+        return host_to_network16(val);
+    }
+
+    /**
      * @brief Converte uint32_t para Network Byte Order (Big Endian) usando C++20 <bit>
      */
     inline std::uint32_t host_to_network32(std::uint32_t val) noexcept {
@@ -116,5 +132,27 @@ namespace paping::common {
      */
     inline std::uint32_t network_to_host32(std::uint32_t val) noexcept {
         return host_to_network32(val);
+    }
+
+    /**
+     * @brief Converte uint64_t para Network Byte Order (Big Endian) para suportar arquivos sem limite de tamanho
+     */
+    inline std::uint64_t host_to_network64(std::uint64_t val) noexcept {
+        if constexpr (std::endian::native == std::endian::big) {
+            return val;
+        } else {
+            return ((val & 0xFF00000000000000ULL) >> 56) |
+                   ((val & 0x00FF000000000000ULL) >> 40) |
+                   ((val & 0x0000FF0000000000ULL) >> 24) |
+                   ((val & 0x000000FF00000000ULL) >> 8)  |
+                   ((val & 0x00000000FF000000ULL) << 8)  |
+                   ((val & 0x0000000000FF0000ULL) << 24) |
+                   ((val & 0x000000000000FF00ULL) << 40) |
+                   ((val & 0x00000000000000FFULL) << 56);
+        }
+    }
+
+    inline std::uint64_t network_to_host64(std::uint64_t val) noexcept {
+        return host_to_network64(val);
     }
 }

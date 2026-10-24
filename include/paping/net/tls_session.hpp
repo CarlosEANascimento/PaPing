@@ -23,6 +23,7 @@ namespace paping::net {
         using DataCallback = std::function<void(const std::vector<std::uint8_t>&)>;
         using HandshakeFailCallback = std::function<void(const boost::system::error_code&, const boost::asio::ip::tcp::endpoint&)>;
         using DisconnectCallback = std::function<void()>;
+        using WriteCompleteCallback = std::function<void(const boost::system::error_code&)>;
 
         explicit TlsSession(boost::asio::ip::tcp::socket socket, boost::asio::ssl::context& ssl_ctx);
         ~TlsSession();
@@ -41,11 +42,16 @@ namespace paping::net {
 
         void send(const void* data, std::size_t size);
         void send(const std::string& message);
+        void send_with_callback(const void* data, std::size_t size, WriteCompleteCallback on_complete);
+        void send_and_close(const void* data, std::size_t size);
+        void send_and_close(const std::string& message);
         void close();
 
+        [[nodiscard]] bool is_closed() const { return is_closed_; }
         [[nodiscard]] const PeerInfo& peer_info() const { return peer_info_; }
 
     private:
+        void enqueue_packet(const void* data, std::size_t size, bool close_after, WriteCompleteCallback on_complete);
         void do_read_header();
         void do_read_body(std::uint32_t body_length);
         void do_write();
@@ -63,6 +69,8 @@ namespace paping::net {
         // Fila de escrita para concorrencia segura
         struct OutgoingPacket {
             std::vector<std::uint8_t> buffer;
+            bool close_after{false};
+            WriteCompleteCallback on_complete{};
         };
 
         std::deque<OutgoingPacket> write_queue_;
@@ -73,6 +81,6 @@ namespace paping::net {
         DisconnectCallback on_disconnected_;
 
         bool is_closed_{false};
-        static constexpr std::uint32_t MAX_PAYLOAD_SIZE = 16 * 1024 * 1024; // 16 MB max    
+        static constexpr std::uint32_t MAX_PAYLOAD_SIZE = 16 * 1024 * 1024; // 16 MB max por frame
     };
 }
