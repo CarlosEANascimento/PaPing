@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <future>
 #include <iomanip>
@@ -160,6 +161,100 @@ static std::uint16_t read_port(const std::string &prompt,
     return default_port;
 }
 
+// === [US-17] Sincronizador de prompt interativo "[Y/N] Aceitar arquivo?" ===
+// Como a thread principal fica lendo std::cin via std::getline, a thread de rede (io_thread)
+// solicita a confirmacao por meio desta estrutura e aguarda a resposta ("Y" ou "N") do usuario.
+struct InteractiveFilePrompt
+{
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool waiting{false};
+    bool decision{false};
+    bool decided{false};
+
+    bool request_confirmation(const std::string &filename, std::uint64_t total_bytes, const std::atomic<bool> &running)
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        waiting = true;
+        decided = false;
+        decision = false;
+
+        clear_current_line();
+        std::cout << "[" << get_current_time() << "] [Sistema] Arquivo recebido: '"
+                  << filename << "' (" << total_bytes
+                  << " bytes). [Y/N] Aceitar arquivo? " << std::flush;
+
+        cv.wait(lk, [&]() { return decided || !running.load(); });
+        waiting = false;
+        return decision;
+    }
+
+    bool try_consume_line(const std::string &line)
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        if (!waiting)
+        {
+            return false;
+        }
+        std::string trimmed = line;
+        trimmed.erase(0, trimmed.find_first_not_of(" \t\r\n"));
+        if (!trimmed.empty() && (trimmed[0] == 'Y' || trimmed[0] == 'y' || trimmed[0] == 'S' || trimmed[0] == 's'))
+        {
+            decision = true;
+        }
+        else
+        {
+            decision = false;
+        }
+        decided = true;
+        cv.notify_all();
+        return true;
+    }
+
+    void cancel()
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        if (waiting)
+        {
+            decision = false;
+            decided = true;
+            cv.notify_all();
+        }
+    }
+};
+
+// Extrai o caminho do arquivo e um offset opcional de retomada (--resume <bytes>) do comando /send
+static bool parse_send_command(const std::string &line, std::string &out_path, std::uint64_t &out_resume_offset)
+{
+    out_path.clear();
+    out_resume_offset = 0;
+
+    std::string rest = (line.size() > 6) ? line.substr(6) : "";
+    auto resume_pos = rest.find(" --resume ");
+    if (resume_pos != std::string::npos)
+    {
+        std::string offset_str = rest.substr(resume_pos + 10);
+        rest = rest.substr(0, resume_pos);
+        try
+        {
+            out_resume_offset = std::stoull(offset_str);
+        }
+        catch (...)
+        {
+            out_resume_offset = 0;
+        }
+    }
+
+    auto first = rest.find_first_not_of(" \t\"'");
+    if (first == std::string::npos)
+    {
+        return false;
+    }
+    auto last = rest.find_last_not_of(" \t\"'");
+    out_path = rest.substr(first, last - first + 1);
+    return !out_path.empty();
+}
+
 // === MODO SERVIDOR — chat com broadcast ===
 static int run_server(const std::string &admin_nick, std::uint16_t port,
                       std::size_t max_users,
@@ -179,10 +274,11 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
     std::mutex peers_mtx;
     std::vector<ConnectedPeer> peers;
     std::atomic<bool> running{true};
+    InteractiveFilePrompt file_prompt;
 
     // --- Callback: novo peer conectado (apos handshake mTLS) ---
     server.set_on_peer_connected(
-        [&peers_mtx, &peers,
+        [&peers_mtx, &peers, &running, &file_prompt,
          max_users](std::shared_ptr<paping::net::TlsSession> session,
                     const paping::net::PeerInfo &peer)
         {
@@ -195,7 +291,14 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                 }
                 else
                 {
-                    auto receiver = std::make_shared<paping::net::FileReceiver>("received_files");
+                    // [US-17] Receptor restrito exclusivamente a pasta Downloads
+                    auto receiver = std::make_shared<paping::net::FileReceiver>(
+                        paping::net::get_downloads_directory(), true);
+                    receiver->set_on_file_accept(
+                        [&file_prompt, &running](const std::string &filename, std::uint64_t total_bytes) -> bool
+                        {
+                            return file_prompt.request_confirmation(filename, total_bytes, running);
+                        });
                     receiver->set_on_file_completed(
                         [session](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
                         {
@@ -376,6 +479,12 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
         // Apaga a linha que acabou de ser digitada para evitar duplicidade na tela
         std::cout << "\033[1A\r\033[K" << std::flush;
 
+        // [US-17] Se houver um prompt "[Y/N] Aceitar arquivo?" pendente, consome a resposta aqui
+        if (file_prompt.try_consume_line(line))
+        {
+            continue;
+        }
+
         if (line.empty())
         {
             if (quick_msg.empty())
@@ -397,18 +506,17 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
         if (line == "/sair")
         {
             running.store(false);
+            file_prompt.cancel();
             break;
         }
         if (line == "/send" || line.rfind("/send ", 0) == 0)
         {
-            std::string raw_path = (line.size() > 6) ? line.substr(6) : "";
-            raw_path.erase(0, raw_path.find_first_not_of(" \t\"'"));
-            if (!raw_path.empty())
-                raw_path.erase(raw_path.find_last_not_of(" \t\"'") + 1);
+            std::string raw_path;
+            std::uint64_t resume_offset = 0;
 
-            if (raw_path.empty())
+            if (!parse_send_command(line, raw_path, resume_offset))
             {
-                display_message("[AVISO] Uso: /send <caminho_do_arquivo>");
+                display_message("[AVISO] Uso: /send <caminho_do_arquivo> [--resume <offset_bytes>]");
                 continue;
             }
 
@@ -445,7 +553,9 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                             {
                                 display_message("[ERRO] " + detail);
                             }
-                        }))
+                        },
+                        paping::net::DEFAULT_FILE_CHUNK_SIZE,
+                        resume_offset))
                 {
                     display_message("[ERRO] " + err);
                     break;
@@ -473,6 +583,7 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
     }
 
     std::cout << "\n[*] Encerrando servidor..." << std::endl;
+    file_prompt.cancel();
 
     // Fecha todas as sessões ativas
     std::vector<std::shared_ptr<paping::net::TlsSession>> to_close;
@@ -494,6 +605,9 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
     if (io_thread.joinable())
         io_thread.join();
 
+    // [US-18] Garante que nenhum arquivo temporario (.tmp) seja deixado em cache ao encerrar
+    (void)paping::net::cleanup_temp_files_in_dir(paping::net::get_downloads_directory());
+
     return 0;
 }
 
@@ -514,8 +628,15 @@ static int run_client(const std::string &nickname, const std::string &host,
     paping::net::TlsClient client(io_ctx, ssl_ctx);
     std::atomic<bool> connected{false};
     std::atomic<bool> running{true};
+    InteractiveFilePrompt file_prompt;
 
-    paping::net::FileReceiver file_receiver("received_files");
+    // [US-17] Receptor do cliente restrito exclusivamente a pasta Downloads
+    paping::net::FileReceiver file_receiver(paping::net::get_downloads_directory(), true);
+    file_receiver.set_on_file_accept(
+        [&file_prompt, &running](const std::string &filename, std::uint64_t total_bytes) -> bool
+        {
+            return file_prompt.request_confirmation(filename, total_bytes, running);
+        });
     file_receiver.set_on_file_completed(
         [](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
         {
@@ -527,7 +648,10 @@ static int run_client(const std::string &nickname, const std::string &host,
         [&running](const std::string &err_msg)
         {
             display_message(err_msg);
-            running.store(false);
+            if (err_msg.find("Envio Recusado") == std::string::npos)
+            {
+                running.store(false);
+            }
         });
 
     std::promise<bool> conn_promise;
@@ -627,6 +751,12 @@ static int run_client(const std::string &nickname, const std::string &host,
         // Apaga a linha que acabou de ser digitada para evitar duplicidade na tela
         std::cout << "\033[1A\r\033[K" << std::flush;
 
+        // [US-17] Se houver um prompt "[Y/N] Aceitar arquivo?" pendente, consome a resposta aqui
+        if (file_prompt.try_consume_line(line))
+        {
+            continue;
+        }
+
         if (line.empty())
         {
             if (quick_msg.empty())
@@ -648,18 +778,17 @@ static int run_client(const std::string &nickname, const std::string &host,
         if (line == "/sair")
         {
             running.store(false);
+            file_prompt.cancel();
             break;
         }
         if (line == "/send" || line.rfind("/send ", 0) == 0)
         {
-            std::string raw_path = (line.size() > 6) ? line.substr(6) : "";
-            raw_path.erase(0, raw_path.find_first_not_of(" \t\"'"));
-            if (!raw_path.empty())
-                raw_path.erase(raw_path.find_last_not_of(" \t\"'") + 1);
+            std::string raw_path;
+            std::uint64_t resume_offset = 0;
 
-            if (raw_path.empty())
+            if (!parse_send_command(line, raw_path, resume_offset))
             {
-                display_message("[AVISO] Uso: /send <caminho_do_arquivo>");
+                display_message("[AVISO] Uso: /send <caminho_do_arquivo> [--resume <offset_bytes>]");
                 continue;
             }
 
@@ -678,7 +807,9 @@ static int run_client(const std::string &nickname, const std::string &host,
                             {
                                 display_message("[ERRO] " + detail);
                             }
-                        }))
+                        },
+                        paping::net::DEFAULT_FILE_CHUNK_SIZE,
+                        resume_offset))
                 {
                     display_message("[ERRO] " + err);
                 }
@@ -693,10 +824,14 @@ static int run_client(const std::string &nickname, const std::string &host,
     }
 
     std::cout << "\n[*] Encerrando..." << std::endl;
+    file_prompt.cancel();
     client.disconnect();
     io_ctx.stop();
     if (io_thread.joinable())
         io_thread.join();
+
+    // [US-18] Garante que nenhum arquivo temporario (.tmp) seja deixado em cache ao encerrar
+    (void)paping::net::cleanup_temp_files_in_dir(paping::net::get_downloads_directory());
 
     return 0;
 }

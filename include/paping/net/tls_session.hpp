@@ -21,6 +21,12 @@ namespace paping::net {
         using SocketType = boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
         using ConnectedCallback = std::function<void(const PeerInfo&)>;
         using DataCallback = std::function<void(const std::vector<std::uint8_t>&)>;
+        /**
+         * @brief Callback interno de controle de protocolo (ex: ACK/NACK de chunks na US-14).
+         * Se retornar true, o frame foi consumido pelo controlador de transferencia e nao precisa
+         * ser repassado ao callback geral de dados (on_data_).
+         */
+        using ControlDataCallback = std::function<bool(const std::vector<std::uint8_t>&)>;
         using HandshakeFailCallback = std::function<void(const boost::system::error_code&, const boost::asio::ip::tcp::endpoint&)>;
         using DisconnectCallback = std::function<void()>;
         using WriteCompleteCallback = std::function<void(const boost::system::error_code&)>;
@@ -34,6 +40,7 @@ namespace paping::net {
 
         void set_on_connected(ConnectedCallback cb) { on_connected_ = std::move(cb); }
         void set_on_data(DataCallback cb) { on_data_ = std::move(cb); }
+        void set_on_control_data(ControlDataCallback cb) { on_control_data_ = std::move(cb); }
         void set_on_handshake_failed(HandshakeFailCallback cb) { on_handshake_failed_ = std::move(cb); }
         void set_on_disconnected(DisconnectCallback cb) { on_disconnected_ = std::move(cb); }
 
@@ -77,6 +84,7 @@ namespace paping::net {
 
         ConnectedCallback on_connected_;
         DataCallback on_data_;
+        ControlDataCallback on_control_data_;
         HandshakeFailCallback on_handshake_failed_;
         DisconnectCallback on_disconnected_;
 

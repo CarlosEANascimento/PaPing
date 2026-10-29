@@ -1,5 +1,5 @@
 {
-  "tests": 9,
+  "tests": 15,
   "name": "AllTests",
   "testsuites": [
     {
@@ -15,7 +15,7 @@
     },
     {
       "name": "MtlsTransportTest",
-      "tests": 8,
+      "tests": 14,
       "testsuite": [
         {
           "name": "Test_Handshake_Success",
@@ -56,6 +56,36 @@
           "name": "Test_FileTransfer_SadPath_DiskFull_MidTransferLimit",
           "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
           "line": 520
+        },
+        {
+          "name": "Test_US14_ChunkedFileReader_LowRamOptimization",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 603
+        },
+        {
+          "name": "Test_US14_ChunkChecksum_SelectiveRetransmissionOnFailure",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 662
+        },
+        {
+          "name": "Test_US14_FileTransfer_ResumeFromByte5000000",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 753
+        },
+        {
+          "name": "Test_US17_RestrictSaveToDownloadsOnly",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 851
+        },
+        {
+          "name": "Test_US17_TransferRefused_BufferCleanupAndPartialDeletion",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 938
+        },
+        {
+          "name": "Test_US18_NoTemporaryFilesLeftInCache",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 1021
         }
       ]
     }

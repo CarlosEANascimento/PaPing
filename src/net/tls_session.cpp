@@ -135,7 +135,12 @@ namespace paping::net {
             [this, self](const boost::system::error_code& ec, std::size_t /*bytes_transferred*/) {
                 if (is_closed_) return;
                 if (!ec) {
-                    if (on_data_) {
+                    bool consumed = false;
+                    if (on_control_data_) {
+                        auto control_cb = on_control_data_;
+                        consumed = control_cb(read_buffer_);
+                    }
+                    if (!consumed && on_data_) {
                         on_data_(read_buffer_);
                     }
                     if (!read_buffer_.empty()) {
@@ -303,6 +308,8 @@ namespace paping::net {
             paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
             read_buffer_.clear();
         }
+
+        on_control_data_ = nullptr;
 
         if (on_disconnected_) {
             on_disconnected_();

@@ -597,3 +597,504 @@ TEST_F(MtlsTransportTest, Test_FileTransfer_SadPath_DiskFull_MidTransferLimit) {
     fs::remove_all(temp_root);
 }
 
+// -----------------------------------------------------------------------------
+// [US-14 Task 1] Leitura em blocos (Chunks) otimizada para baixo uso de RAM
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US14_ChunkedFileReader_LowRamOptimization) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us14_chunks";
+    fs::remove_all(temp_root);
+    fs::create_directories(temp_root);
+
+    fs::path src_file = temp_root / "render_video.mp4";
+    // Gera arquivo binario de 9 MB para testar fatiamento em chunks de 4 MB (4MB + 4MB + 1MB)
+    const std::size_t total_len = 9 * 1024 * 1024;
+    std::vector<std::uint8_t> source_data(total_len);
+    for (std::size_t i = 0; i < total_len; ++i) {
+        source_data[i] = static_cast<std::uint8_t>((i * 73 + 19) & 0xFF);
+    }
+    {
+        std::ofstream ofs(src_file, std::ios::binary);
+        ASSERT_TRUE(ofs.is_open());
+        ofs.write(reinterpret_cast<const char*>(source_data.data()), static_cast<std::streamsize>(source_data.size()));
+    }
+
+    paping::net::ChunkedFileReader reader;
+    std::string err;
+    ASSERT_TRUE(reader.open(src_file, err, paping::net::DEFAULT_FILE_CHUNK_SIZE)) << err;
+    EXPECT_EQ(reader.total_size(), total_len);
+    // Verifica que o buffer de RAM alocado e estritamente de 4 MB (muito abaixo do limite de 100 MB da US-14)
+    EXPECT_EQ(reader.peak_ram_usage(), paping::net::DEFAULT_FILE_CHUNK_SIZE);
+    EXPECT_LT(reader.peak_ram_usage(), paping::net::MAX_FILE_TRANSFER_RAM_BYTES);
+
+    std::vector<std::uint8_t> reconstructed;
+    reconstructed.reserve(total_len);
+
+    std::uint32_t expected_idx = 0;
+    while (true) {
+        std::vector<std::uint8_t> chunk;
+        std::uint32_t idx = 0;
+        std::uint64_t offset = 0;
+        std::uint32_t crc = 0;
+        ASSERT_TRUE(reader.read_next_chunk(chunk, idx, offset, crc, err)) << err;
+        if (chunk.empty()) break;
+
+        EXPECT_EQ(idx, expected_idx);
+        EXPECT_EQ(offset, reconstructed.size());
+        EXPECT_EQ(crc, paping::net::compute_chunk_checksum(chunk.data(), chunk.size()));
+        EXPECT_LE(chunk.size(), paping::net::DEFAULT_FILE_CHUNK_SIZE);
+
+        reconstructed.insert(reconstructed.end(), chunk.begin(), chunk.end());
+        ++expected_idx;
+    }
+
+    EXPECT_EQ(expected_idx, 3u); // 4 MB + 4 MB + 1 MB = 3 chunks
+    EXPECT_EQ(reconstructed, source_data);
+    EXPECT_LE(reader.peak_ram_usage(), paping::net::DEFAULT_FILE_CHUNK_SIZE);
+
+    reader.close();
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-14 Task 2] Checksums individuais por chunk e reenvio APENAS do bloco falho
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US14_ChunkChecksum_SelectiveRetransmissionOnFailure) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us14_checksum_retry";
+    fs::path src_dir = temp_root / "src";
+    fs::path dst_dir = temp_root / "dst";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(dst_dir);
+
+    fs::path src_file = src_dir / "dataset_blocos.bin";
+    // 5 blocos de 32 KB = 160 KB
+    const std::size_t chunk_sz = 32 * 1024;
+    const std::size_t total_sz = 5 * chunk_sz;
+    std::vector<std::uint8_t> expected_bytes(total_sz);
+    for (std::size_t i = 0; i < total_sz; ++i) {
+        expected_bytes[i] = static_cast<std::uint8_t>((i * 131 + 7) & 0xFF);
+    }
+    {
+        std::ofstream ofs(src_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(expected_bytes.data()), static_cast<std::streamsize>(expected_bytes.size()));
+    }
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    paping::net::FileReceiver receiver(dst_dir);
+    std::promise<fs::path> completed_promise;
+    auto completed_future = completed_promise.get_future();
+
+    receiver.set_on_file_completed([&completed_promise](const fs::path& saved_path, std::uint64_t /*total_bytes*/) {
+        completed_promise.set_value(saved_path);
+    });
+
+    server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        receiver.handle_frame(session, data);
+    });
+
+    auto stats = std::make_shared<paping::net::FileTransferStats>();
+    paping::net::TlsClient client(io_ctx, client_ssl);
+
+    client.set_on_connected([&client, &src_file, &stats, chunk_sz](const paping::net::PeerInfo& /*info*/) {
+        std::string err;
+        // Injeta corrupcao PROPOSITAL apenas no chunk de indice 2 na sua 1a tentativa de envio
+        auto mutator = [](std::uint32_t chunk_index, std::uint32_t attempt, std::vector<std::uint8_t>& raw_frame) {
+            if (chunk_index == 2 && attempt == 1 && raw_frame.size() > 25) {
+                raw_frame[20] ^= 0xFF; // Inverte bits no payload do chunk #2
+            }
+        };
+
+        bool started = paping::net::async_send_file(
+            client.session(), src_file, err, {}, chunk_sz, 0, mutator, stats
+        );
+        EXPECT_TRUE(started) << err;
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(completed_future.wait_for(5s), std::future_status::ready);
+    fs::path saved_file = completed_future.get();
+
+    // Valida que exatamente 1 chunk foi detectado como corrompido e APENAS ele foi reenviado!
+    EXPECT_EQ(receiver.corrupted_chunks_count(), 1u);
+    EXPECT_EQ(receiver.verified_chunks_count(), 5u);
+    EXPECT_EQ(stats->chunks_sent, 5u);
+    EXPECT_EQ(stats->chunks_retransmitted, 1u);
+
+    // Valida que o arquivo final reconstruido e 100% identico ao original
+    std::vector<std::uint8_t> final_bytes;
+    std::string read_err;
+    ASSERT_TRUE(paping::net::read_binary_file(saved_file, final_bytes, read_err)) << read_err;
+    EXPECT_EQ(final_bytes, expected_bytes);
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-14 Caminho Feliz - Retomada] Retomada a partir do byte 5.000.000 (byte 5.000.001)
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US14_FileTransfer_ResumeFromByte5000000) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us14_resume_5m";
+    fs::path src_dir = temp_root / "src";
+    fs::path dst_dir = temp_root / "dst";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(dst_dir);
+
+    fs::path src_file = src_dir / "video_bruto.mp4";
+    // Cria arquivo de 6 MB (6.291.456 bytes) para testar retomada exata a partir do byte 5.000.000
+    const std::size_t total_size = 6 * 1024 * 1024;
+    const std::uint64_t disconnect_byte = 5000000ULL;
+    std::vector<std::uint8_t> original_bytes(total_size);
+    for (std::size_t i = 0; i < total_size; ++i) {
+        original_bytes[i] = static_cast<std::uint8_t>((i * 41 + 29) & 0xFF);
+    }
+    {
+        std::ofstream ofs(src_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(original_bytes.data()), static_cast<std::streamsize>(original_bytes.size()));
+    }
+
+    // Simula que os primeiros 5.000.000 bytes ja haviam sido recebidos antes da queda de rede
+    fs::path partial_tmp = dst_dir / "video_bruto.mp4.tmp";
+    {
+        std::ofstream ofs_partial(partial_tmp, std::ios::binary);
+        ofs_partial.write(reinterpret_cast<const char*>(original_bytes.data()), static_cast<std::streamsize>(disconnect_byte));
+    }
+    ASSERT_EQ(fs::file_size(partial_tmp), disconnect_byte);
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    paping::net::FileReceiver receiver(dst_dir);
+    std::promise<fs::path> completed_promise;
+    auto completed_future = completed_promise.get_future();
+
+    receiver.set_on_file_completed([&completed_promise](const fs::path& saved_path, std::uint64_t /*total*/) {
+        completed_promise.set_value(saved_path);
+    });
+
+    server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        receiver.handle_frame(session, data);
+    });
+
+    auto stats = std::make_shared<paping::net::FileTransferStats>();
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&client, &src_file, &stats, disconnect_byte](const paping::net::PeerInfo& /*info*/) {
+        std::string err;
+        // Retoma o envio a partir do offset 5.000.000 (ou seja, enviando do 5.000.001o byte em diante)
+        bool started = paping::net::async_send_file(
+            client.session(),
+            src_file,
+            err,
+            {},
+            paping::net::DEFAULT_FILE_CHUNK_SIZE,
+            disconnect_byte,
+            {},
+            stats
+        );
+        EXPECT_TRUE(started) << err;
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(completed_future.wait_for(5s), std::future_status::ready);
+    fs::path final_file = completed_future.get();
+
+    // Verifica que apenas os bytes restantes (total_size - 5.000.000) precisaram trafegar na retomada
+    EXPECT_EQ(stats->bytes_sent, total_size - disconnect_byte);
+    EXPECT_LT(stats->peak_ram_bytes, paping::net::MAX_FILE_TRANSFER_RAM_BYTES);
+
+    // Verifica que o arquivo final esta completo e identico byte a byte ao original, sem corromper
+    std::vector<std::uint8_t> final_bytes;
+    std::string read_err;
+    ASSERT_TRUE(paping::net::read_binary_file(final_file, final_bytes, read_err)) << read_err;
+    EXPECT_EQ(final_bytes.size(), original_bytes.size());
+    EXPECT_EQ(final_bytes, original_bytes);
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-17 Task 3] Restringir salvamento do arquivo apenas na pasta Downloads
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US17_RestrictSaveToDownloadsOnly) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us17_downloads";
+    fs::path src_dir = temp_root / "src";
+    fs::path allowed_downloads = temp_root / "Downloads";
+    fs::path forbidden_dir = temp_root / "DocumentosSecretos";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+
+    // Verifica validacao da pasta Downloads
+    EXPECT_TRUE(paping::net::is_valid_downloads_directory("Downloads"));
+    EXPECT_TRUE(paping::net::is_valid_downloads_directory(allowed_downloads));
+    EXPECT_FALSE(paping::net::is_valid_downloads_directory(forbidden_dir));
+    EXPECT_FALSE(paping::net::is_valid_downloads_directory("../Downloads"));
+
+    // Instancia receptor com restricao estrita a pasta Downloads ativada
+    paping::net::FileReceiver receiver(allowed_downloads, true);
+    EXPECT_TRUE(receiver.is_restricted_to_downloads());
+    EXPECT_EQ(receiver.target_directory(), allowed_downloads);
+
+    // Tentativa de alterar o diretorio para fora de Downloads deve ser bloqueada
+    EXPECT_FALSE(receiver.set_target_directory(forbidden_dir));
+    EXPECT_EQ(receiver.target_directory(), allowed_downloads);
+
+    // Envia uma minuta contratual DOCX e confirma o recebimento ("[Y/N] Aceitar arquivo?" -> Y)
+    fs::path src_docx = src_dir / "minuta_contrato.docx";
+    std::vector<std::uint8_t> docx_bytes = {'P', 'K', 0x03, 0x04, 'C', 'O', 'N', 'T', 'R', 'A', 'T', 'O'};
+    {
+        std::ofstream ofs(src_docx, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(docx_bytes.data()), static_cast<std::streamsize>(docx_bytes.size()));
+    }
+
+    bool prompt_called = false;
+    receiver.set_on_file_accept([&prompt_called](const std::string& filename, std::uint64_t /*bytes*/) -> bool {
+        prompt_called = true;
+        EXPECT_EQ(filename, "minuta_contrato.docx");
+        return true; // Simula usuario pressionando 'Y'
+    });
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    std::promise<fs::path> saved_promise;
+    auto saved_future = saved_promise.get_future();
+    receiver.set_on_file_completed([&saved_promise](const fs::path& saved_path, std::uint64_t /*total*/) {
+        saved_promise.set_value(saved_path);
+    });
+
+    server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        receiver.handle_frame(session, data);
+    });
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&client, &src_docx](const paping::net::PeerInfo& /*info*/) {
+        std::string err;
+        (void)paping::net::async_send_file(client.session(), src_docx, err);
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(saved_future.wait_for(3s), std::future_status::ready);
+    fs::path saved_path = saved_future.get();
+
+    EXPECT_TRUE(prompt_called);
+    EXPECT_EQ(saved_path, allowed_downloads / "minuta_contrato.docx");
+    EXPECT_TRUE(fs::exists(allowed_downloads / "minuta_contrato.docx"));
+    EXPECT_FALSE(fs::exists(forbidden_dir));
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-17 Task 4] Limpeza de buffer RAM e exclusao parcial caso transferencia seja recusada ("N")
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US17_TransferRefused_BufferCleanupAndPartialDeletion) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us17_refused";
+    fs::path src_dir = temp_root / "src";
+    fs::path downloads_dir = temp_root / "Downloads";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(downloads_dir);
+
+    fs::path src_file = src_dir / "minuta_sigilosa.docx";
+    std::vector<std::uint8_t> confidential_data(64 * 1024, 0x77);
+    {
+        std::ofstream ofs(src_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(confidential_data.data()), static_cast<std::streamsize>(confidential_data.size()));
+    }
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    paping::net::FileReceiver server_receiver(downloads_dir, true);
+    // Simula destinatario pressionando "N" no prompt "[Y/N] Aceitar arquivo?"
+    server_receiver.set_on_file_accept([](const std::string& /*filename*/, std::uint64_t /*bytes*/) -> bool {
+        return false;
+    });
+
+    server.set_on_data_received([&server_receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        server_receiver.handle_frame(session, data);
+    });
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    paping::net::FileReceiver client_receiver(downloads_dir, true);
+
+    std::promise<std::string> sender_notified_promise;
+    auto sender_notified_future = sender_notified_promise.get_future();
+    std::atomic<bool> notified_set{false};
+
+    client_receiver.set_on_file_error([&sender_notified_promise, &notified_set](const std::string& msg) {
+        if (!notified_set.exchange(true)) {
+            sender_notified_promise.set_value(msg);
+        }
+    });
+
+    client.set_on_data_received([&client, &client_receiver](const std::vector<std::uint8_t>& data) {
+        client_receiver.handle_frame(client.session(), data);
+    });
+
+    client.set_on_connected([&client, &src_file](const paping::net::PeerInfo& /*info*/) {
+        std::string err;
+        (void)paping::net::async_send_file(client.session(), src_file, err, {}, 16 * 1024);
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    // Remetente deve receber a notificacao "Envio Recusado"
+    ASSERT_EQ(sender_notified_future.wait_for(3s), std::future_status::ready);
+    std::string notification = sender_notified_future.get();
+    EXPECT_NE(notification.find("Envio Recusado"), std::string::npos) << "Notificacao: " << notification;
+
+    // Verifica que o buffer de RAM foi limpo e o arquivo parcial foi excluido do disco
+    EXPECT_TRUE(server_receiver.was_last_transfer_rejected());
+    EXPECT_TRUE(server_receiver.is_ram_buffer_clean());
+    EXPECT_FALSE(fs::exists(downloads_dir / "minuta_sigilosa.docx"));
+    EXPECT_FALSE(fs::exists(downloads_dir / "minuta_sigilosa.docx.tmp"));
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-18 Task 5] Validar que nenhum arquivo temporario (.tmp) e deixado em cache
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US18_NoTemporaryFilesLeftInCache) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us18_no_tmp";
+    fs::path src_dir = temp_root / "src";
+    fs::path downloads_dir = temp_root / "Downloads";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(downloads_dir);
+
+    // 1. Cria um arquivo .tmp residual simulado e valida que a rotina de verificacao e limpeza funciona
+    fs::path orphan_tmp = downloads_dir / "residual_cache.tmp";
+    {
+        std::ofstream ofs(orphan_tmp, std::ios::binary);
+        ofs << "dados_temporarios";
+    }
+    EXPECT_TRUE(paping::net::has_residual_temp_files(downloads_dir));
+    EXPECT_EQ(paping::net::cleanup_temp_files_in_dir(downloads_dir), 1u);
+    EXPECT_FALSE(paping::net::has_residual_temp_files(downloads_dir));
+
+    // 2. Realiza envio completo de planilha salarial de RH e valida ausencia de qualquer .tmp ao final
+    fs::path src_file = src_dir / "planilha_salarial_rh.xlsx";
+    std::vector<std::uint8_t> xlsx_payload(48 * 1024, 0x3C);
+    {
+        std::ofstream ofs(src_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(xlsx_payload.data()), static_cast<std::streamsize>(xlsx_payload.size()));
+    }
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    {
+        paping::net::FileReceiver receiver(downloads_dir, true);
+        std::promise<fs::path> saved_promise;
+        auto saved_future = saved_promise.get_future();
+
+        receiver.set_on_file_completed([&saved_promise](const fs::path& saved_path, std::uint64_t /*total*/) {
+            saved_promise.set_value(saved_path);
+        });
+
+        server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+            receiver.handle_frame(session, data);
+        });
+
+        paping::net::TlsClient client(io_ctx, client_ssl);
+        client.set_on_connected([&client, &src_file](const paping::net::PeerInfo& /*info*/) {
+            std::string err;
+            (void)paping::net::async_send_file(client.session(), src_file, err, {}, 16 * 1024);
+        });
+
+        std::thread runner([&io_ctx]() { io_ctx.run(); });
+        client.async_connect("127.0.0.1", port);
+
+        ASSERT_EQ(saved_future.wait_for(3s), std::future_status::ready);
+        fs::path final_path = saved_future.get();
+        EXPECT_TRUE(fs::exists(final_path));
+
+        // Valida que nenhum arquivo .tmp foi deixado em cache apos a conclusao
+        EXPECT_FALSE(receiver.has_temp_files_in_cache());
+        EXPECT_FALSE(paping::net::has_residual_temp_files(downloads_dir));
+
+        client.disconnect();
+        server.stop();
+        io_ctx.stop();
+        if (runner.joinable()) runner.join();
+    }
+
+    // Valida novamente apos o encerramento/destruicao do FileReceiver
+    EXPECT_FALSE(paping::net::has_residual_temp_files(downloads_dir));
+    fs::remove_all(temp_root);
+}
+
+
