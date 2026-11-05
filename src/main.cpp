@@ -161,6 +161,40 @@ static std::uint16_t read_port(const std::string &prompt,
     return default_port;
 }
 
+// === [US-23] Auditoria do nivel de encriptacao TLS 1.3 obrigatorio ===
+// Le diretamente do OpenSSL a configuracao do contexto e recusa iniciar se TLS 1.3 nao for o unico protocolo.
+static bool audit_tls_or_abort(boost::asio::ssl::context &ssl_ctx, const std::string &role)
+{
+    auto report = paping::net::TlsContextFactory::audit_context(ssl_ctx);
+    std::cout << "[Auditoria TLS " << role << "] " << report.summary() << std::endl;
+    if (!report.tls13_only)
+    {
+        std::cerr << "[ERRO] Auditoria TLS reprovada: a aplicacao exige TLS 1.3 obrigatorio. Encerrando."
+                  << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// Descreve o canal criptografado negociado com um peer (ex: "TLSv1.3, TLS_AES_256_GCM_SHA384")
+static std::string describe_tls_channel(const paping::net::PeerInfo &peer)
+{
+    return (peer.tls_version.empty() ? std::string("TLS ?") : peer.tls_version) + ", " +
+           (peer.cipher_suite.empty() ? std::string("cipher ?") : peer.cipher_suite);
+}
+
+// === [US-22] Exibicao dos hashes MD5/SHA256 calculados no carregamento/recebimento ===
+static void display_file_hashes(const paping::net::FileHashes &hashes, bool verified_with_sender)
+{
+    if (hashes.empty())
+    {
+        return;
+    }
+    display_message("[Integridade] MD5:    " + hashes.md5);
+    display_message("[Integridade] SHA256: " + hashes.sha256 +
+                    (verified_with_sender ? "  (conferido com o remetente: OK)" : ""));
+}
+
 // === [US-17] Sincronizador de prompt interativo "[Y/N] Aceitar arquivo?" ===
 // Como a thread principal fica lendo std::cin via std::getline, a thread de rede (io_thread)
 // solicita a confirmacao por meio desta estrutura e aguarda a resposta ("Y" ou "N") do usuario.
@@ -269,6 +303,10 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
 
     auto ssl_ctx =
         paping::net::TlsContextFactory::create_server_context(server_cfg);
+    if (!audit_tls_or_abort(ssl_ctx, "Servidor"))
+    {
+        return 1;
+    }
     paping::net::TlsServer server(io_ctx, ssl_ctx, port);
 
     std::mutex peers_mtx;
@@ -294,24 +332,37 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                     // [US-17] Receptor restrito exclusivamente a pasta Downloads
                     auto receiver = std::make_shared<paping::net::FileReceiver>(
                         paping::net::get_downloads_directory(), true);
+                    std::weak_ptr<paping::net::FileReceiver> weak_receiver = receiver;
                     receiver->set_on_file_accept(
                         [&file_prompt, &running](const std::string &filename, std::uint64_t total_bytes) -> bool
                         {
-                            return file_prompt.request_confirmation(filename, total_bytes, running);
+                            // [US-18] O terminal do servidor nunca exibe o nome original do arquivo
+                            return file_prompt.request_confirmation(
+                                paping::net::mask_filename(filename), total_bytes, running);
                         });
                     receiver->set_on_file_completed(
-                        [session](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
+                        [session, weak_receiver](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
                         {
-                            std::string msg = "[Sistema] Arquivo recebido e salvo em '" +
-                                              saved_path.string() + "' (" +
-                                              std::to_string(total_bytes) + " bytes).";
-                            display_message(msg);
-                            session->send(msg);
+                            const std::string size_info = " (" + std::to_string(total_bytes) + " bytes).";
+                            // [US-18] Exibicao local com nome mascarado
+                            std::filesystem::path masked_path =
+                                saved_path.parent_path() / paping::net::mask_filename(saved_path.filename().string());
+                            display_message("[Sistema] Arquivo recebido e salvo em '" + masked_path.string() + "'" + size_info);
+
+                            // [US-22] Hashes MD5/SHA256 conferidos fim-a-fim com o remetente
+                            if (auto r = weak_receiver.lock())
+                            {
+                                display_file_hashes(r->last_file_hashes(), r->last_hash_verified());
+                            }
+
+                            // O remetente (que ja conhece o nome) recebe a confirmacao com o nome original
+                            session->send("[Sistema] Arquivo recebido e salvo em '" + saved_path.string() + "'" + size_info);
                         });
                     receiver->set_on_file_error(
                         [](const std::string &err_msg)
                         {
-                            display_message(err_msg);
+                            // [US-18] Mensagens de erro/recusa tambem tem o nome do arquivo mascarado
+                            display_message(paping::net::mask_filenames_in_message(err_msg));
                         });
                     peers.push_back({session, "", false, peer.ip, std::move(receiver)});
                 }
@@ -323,7 +374,8 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
             }
             display_message("[Sistema] Nova conexao de " + peer.ip + ":" +
                             std::to_string(peer.port) + " (CN: " +
-                            peer.common_name + "). Aguardando nickname...");
+                            peer.common_name + ", " + describe_tls_channel(peer) +
+                            "). Aguardando nickname...");
         });
 
     // --- Callback: dados recebidos de um peer ---
@@ -538,26 +590,38 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                 continue;
             }
 
+            // [US-18] No terminal do servidor o arquivo e referenciado apenas pelo nome mascarado
+            const std::string masked_name =
+                paping::net::mask_filename(std::filesystem::path(raw_path).filename().string());
+            display_message("[Sistema] Carregando '" + masked_name + "' e calculando MD5/SHA256 para " +
+                            std::to_string(target_sessions.size()) + " destinatario(s)...");
+
             for (auto &s : target_sessions)
             {
                 std::string err;
+                // [US-22] Estatisticas recebem os hashes calculados durante o carregamento em blocos
+                auto stats = std::make_shared<paping::net::FileTransferStats>();
                 if (!paping::net::async_send_file(
                         s, raw_path, err,
-                        [](bool ok, const std::string &detail)
+                        [masked_name, stats](bool ok, const std::string &detail)
                         {
                             if (ok)
                             {
-                                display_message("[Sistema] Arquivo '" + detail + "' enviado com sucesso.");
+                                display_message("[Sistema] Arquivo '" + masked_name + "' enviado com sucesso.");
+                                display_file_hashes(stats->hashes, false);
                             }
                             else
                             {
-                                display_message("[ERRO] " + detail);
+                                display_message("[ERRO] " + paping::net::mask_filenames_in_message(detail));
                             }
                         },
                         paping::net::DEFAULT_FILE_CHUNK_SIZE,
-                        resume_offset))
+                        resume_offset,
+                        {},
+                        stats))
                 {
-                    display_message("[ERRO] " + err);
+                    // A mensagem original do erro contem o caminho completo; exibe apenas o nome mascarado
+                    display_message("[ERRO] Nao foi possivel carregar o arquivo '" + masked_name + "'.");
                     break;
                 }
             }
@@ -625,6 +689,10 @@ static int run_client(const std::string &nickname, const std::string &host,
 
     auto ssl_ctx =
         paping::net::TlsContextFactory::create_client_context(client_cfg);
+    if (!audit_tls_or_abort(ssl_ctx, "Cliente"))
+    {
+        return 1;
+    }
     paping::net::TlsClient client(io_ctx, ssl_ctx);
     std::atomic<bool> connected{false};
     std::atomic<bool> running{true};
@@ -638,11 +706,13 @@ static int run_client(const std::string &nickname, const std::string &host,
             return file_prompt.request_confirmation(filename, total_bytes, running);
         });
     file_receiver.set_on_file_completed(
-        [](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
+        [&file_receiver](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
         {
             display_message("[Sistema] Arquivo recebido e salvo em '" +
                             saved_path.string() + "' (" +
                             std::to_string(total_bytes) + " bytes).");
+            // [US-22] Hashes MD5/SHA256 do arquivo recebido (conferidos com os do remetente)
+            display_file_hashes(file_receiver.last_file_hashes(), file_receiver.last_hash_verified());
         });
     file_receiver.set_on_file_error(
         [&running](const std::string &err_msg)
@@ -670,7 +740,7 @@ static int run_client(const std::string &nickname, const std::string &host,
 
             clear_current_line();
             std::cout << "[*] Conectado ao servidor (CN: "
-                      << peer.common_name << ")" << std::endl;
+                      << peer.common_name << ", " << describe_tls_channel(peer) << ")" << std::endl;
             std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, ou /sair para encerrar."
                       << std::endl;
             std::cout << "> " << std::flush;
@@ -795,13 +865,16 @@ static int run_client(const std::string &nickname, const std::string &host,
             if (connected.load() && client.session())
             {
                 std::string err;
+                // [US-22] Hashes MD5/SHA256 calculados durante o carregamento do arquivo
+                auto stats = std::make_shared<paping::net::FileTransferStats>();
                 if (!paping::net::async_send_file(
                         client.session(), raw_path, err,
-                        [](bool ok, const std::string &detail)
+                        [stats](bool ok, const std::string &detail)
                         {
                             if (ok)
                             {
                                 display_message("[Sistema] Arquivo '" + detail + "' enviado pelo tunel mTLS.");
+                                display_file_hashes(stats->hashes, false);
                             }
                             else
                             {
@@ -809,7 +882,9 @@ static int run_client(const std::string &nickname, const std::string &host,
                             }
                         },
                         paping::net::DEFAULT_FILE_CHUNK_SIZE,
-                        resume_offset))
+                        resume_offset,
+                        {},
+                        stats))
                 {
                     display_message("[ERRO] " + err);
                 }
@@ -990,10 +1065,26 @@ int main(int argc, char *argv[])
                           << " Conecta ao servidor" << std::endl;
                 std::cout << "  paping --broadcast"
                           << "             Dispara mensagens em lote" << std::endl;
+                std::cout << "  paping --audit-tls"
+                          << "             Audita o nivel de encriptacao (TLS 1.3 obrigatorio)" << std::endl;
                 std::cout << "  paping"
                           << "                         Menu interativo"
                           << std::endl;
                 return 0;
+            }
+
+            // [US-23] Auditoria do nivel de encriptacao sem abrir nenhuma conexao de rede
+            if (mode == "--audit-tls")
+            {
+                paping::net::TlsConfig server_cfg{certs_dir / "ca.crt", certs_dir / "server.crt",
+                                                  certs_dir / "server.key", std::nullopt};
+                paping::net::TlsConfig client_cfg{certs_dir / "ca.crt", certs_dir / "client.crt",
+                                                  certs_dir / "client.key", std::nullopt};
+                auto server_ctx = paping::net::TlsContextFactory::create_server_context(server_cfg);
+                auto client_ctx = paping::net::TlsContextFactory::create_client_context(client_cfg);
+                bool server_ok = audit_tls_or_abort(server_ctx, "Servidor");
+                bool client_ok = audit_tls_or_abort(client_ctx, "Cliente");
+                return (server_ok && client_ok) ? 0 : 1;
             }
 
             if (mode == "--broadcast")

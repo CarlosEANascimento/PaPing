@@ -41,7 +41,7 @@ namespace paping::net {
      * Estrutura detalhada de cada frame (todos os inteiros multi-byte em Big-Endian / Network Byte Order):
      * - FileStart     (0x02): [0x02][uint64_t total_size][uint16_t name_len][filename][opcional: uint64_t resume_offset]
      * - FileChunk     (0x03): [0x03][uint32_t chunk_index][uint64_t chunk_offset][uint32_t crc32_checksum][raw_bytes...]
-     * - FileEnd       (0x04): [0x04]
+     * - FileEnd       (0x04): [0x04][opcional (US-22): 16B md5][32B sha256]
      * - FileError     (0x05): [0x05][utf8_error_msg]
      * - FileChunkAck  (0x06): [0x06][uint32_t chunk_index]
      * - FileChunkNack (0x07): [0x07][uint32_t chunk_index][uint64_t chunk_offset][uint32_t chunk_length]
@@ -111,6 +111,149 @@ namespace paping::net {
      * @return true se ainda houver algum arquivo .tmp residual, false se o cache estiver limpo
      */
     [[nodiscard]] bool has_residual_temp_files(const std::filesystem::path& dir_path) noexcept;
+
+    // ============================================================================
+    // Privacidade de Nomes de Arquivo no Terminal do Servidor (US-18)
+    // ============================================================================
+
+    /**
+     * @brief [US-18] Oculta o nome original de um arquivo exibindo apenas a extensao.
+     *
+     * Protege a privacidade dos nomes de arquivo nos logs do terminal do servidor,
+     * impedindo que o conteudo transferido seja deduzido pelo nome.
+     * Extensoes suspeitas (longas ou com caracteres nao alfanumericos) tambem sao ocultadas,
+     * pois poderiam carregar parte do nome original.
+     *
+     * Exemplos:
+     *   "relatorio_financeiro.pdf"  -> "arquivo_***.pdf"
+     *   "contrato_sigiloso.docx"    -> "arquivo_***.docx"
+     *   "foto"                      -> "arquivo_***"
+     *
+     * @param filename Nome original do arquivo (pode conter diretorios; apenas o nome base e considerado)
+     * @return Nome mascarado (extensao preservada, nome substituido por ***)
+     */
+    [[nodiscard]] std::string mask_filename(const std::string& filename);
+
+    /**
+     * @brief [US-18] Mascara o nome de arquivo citado entre aspas simples em uma mensagem de sistema.
+     *
+     * As mensagens do protocolo de arquivos sempre citam o nome entre aspas simples
+     * (ex: "Envio Recusado: o destinatario recusou o arquivo 'contrato.docx'").
+     * Esta funcao substitui o trecho entre a PRIMEIRA e a ULTIMA aspa simples pelo nome mascarado,
+     * o que tambem cobre nomes que contenham apostrofos (ex: "joao's notes.pdf").
+     *
+     * @param message Mensagem original
+     * @return Mensagem com o nome do arquivo mascarado (inalterada se nao houver trecho entre aspas)
+     */
+    [[nodiscard]] std::string mask_filenames_in_message(const std::string& message);
+
+    // ============================================================================
+    // Hashes Criptograficos de Integridade no Carregamento (US-22)
+    // ============================================================================
+
+    /**
+     * @brief Tamanho em bytes dos digests transportados no frame FileEnd estendido (US-22).
+     */
+    inline constexpr std::size_t MD5_DIGEST_BYTES = 16;
+    inline constexpr std::size_t SHA256_DIGEST_BYTES = 32;
+
+    /**
+     * @brief [US-22] Par de hashes (hexadecimal minusculo) de um arquivo.
+     */
+    struct FileHashes {
+        std::string md5;    // 32 caracteres hexadecimais
+        std::string sha256; // 64 caracteres hexadecimais
+
+        [[nodiscard]] bool empty() const noexcept { return md5.empty() && sha256.empty(); }
+    };
+
+    /**
+     * @brief [US-22] Calculadora incremental de MD5 e SHA256 (OpenSSL EVP API) em uma unica passada.
+     *
+     * Permite calcular os hashes enquanto o arquivo e carregado em blocos (chunks) pelo
+     * ChunkedFileReader, sem precisar reler o arquivo inteiro nem carrega-lo na RAM.
+     */
+    class FileHasher {
+    public:
+        FileHasher();
+        ~FileHasher();
+
+        FileHasher(const FileHasher&) = delete;
+        FileHasher& operator=(const FileHasher&) = delete;
+
+        /**
+         * @brief Reinicia os contextos MD5/SHA256 para uma nova rodada de calculo.
+         * @return true se os contextos do OpenSSL foram inicializados com sucesso
+         */
+        bool reset() noexcept;
+
+        /**
+         * @brief Acrescenta um bloco de bytes aos dois digests.
+         */
+        void update(const std::uint8_t* data, std::size_t length) noexcept;
+
+        /**
+         * @brief Acrescenta aos digests os primeiros @p length bytes de um arquivo local
+         * (usado para cobrir o trecho ja transferido antes de uma retomada / resume da US-14).
+         */
+        bool update_from_file(const std::filesystem::path& filepath, std::uint64_t length, std::string& out_error);
+
+        /**
+         * @brief Finaliza os digests e devolve os bytes brutos (16B MD5 + 32B SHA256).
+         * Apos a finalizacao e necessario chamar reset() antes de reutilizar.
+         */
+        bool finalize_raw(std::uint8_t (&out_md5)[MD5_DIGEST_BYTES],
+                          std::uint8_t (&out_sha256)[SHA256_DIGEST_BYTES]) noexcept;
+
+        /**
+         * @brief Finaliza os digests e devolve-os em hexadecimal.
+         */
+        [[nodiscard]] FileHashes finalize();
+
+        [[nodiscard]] bool is_active() const noexcept { return active_; }
+        [[nodiscard]] std::uint64_t bytes_hashed() const noexcept { return bytes_hashed_; }
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+        bool active_{false};
+        std::uint64_t bytes_hashed_{0};
+    };
+
+    /**
+     * @brief [US-22] Converte bytes brutos em string hexadecimal minuscula.
+     */
+    [[nodiscard]] std::string bytes_to_hex(const std::uint8_t* data, std::size_t length);
+
+    /**
+     * @brief [US-22] Calcula MD5 e SHA256 de um arquivo local numa unica leitura em blocos.
+     *
+     * @param filepath Caminho do arquivo
+     * @param out_hashes Recebe os hashes em hexadecimal
+     * @param out_error Mensagem amigavel em caso de falha
+     * @return true se os hashes foram calculados com sucesso
+     */
+    [[nodiscard]] bool compute_file_hashes(
+        const std::filesystem::path& filepath,
+        FileHashes& out_hashes,
+        std::string& out_error
+    );
+
+    /**
+     * @brief [US-22] Calcula o hash MD5 de um arquivo local (32 caracteres hex, vazio em caso de erro).
+     */
+    [[nodiscard]] std::string compute_file_md5(
+        const std::filesystem::path& filepath,
+        std::string& out_error
+    );
+
+    /**
+     * @brief [US-22] Calcula o hash SHA256 de um arquivo local (64 caracteres hex, vazio em caso de erro).
+     */
+    [[nodiscard]] std::string compute_file_sha256(
+        const std::filesystem::path& filepath,
+        std::string& out_error
+    );
 
     // ============================================================================
     // Leitura Binaria Local (US-02 e US-14)
@@ -231,6 +374,7 @@ namespace paping::net {
         std::uint32_t chunks_retransmitted{0};
         std::uint64_t bytes_sent{0};
         std::size_t peak_ram_bytes{0};
+        FileHashes hashes; // [US-22] MD5/SHA256 calculados durante o carregamento do arquivo
     };
 
     /**
@@ -282,6 +426,8 @@ namespace paping::net {
      *           parcial caso a transferencia seja recusada ("Envio Recusado").
      * - [US-18] Escrita em arquivo temporario (.tmp) durante a transmissao com limpeza estrita
      *           garantindo que nenhum arquivo .tmp jamais seja deixado em cache.
+     * - [US-22] Calculo incremental de MD5/SHA256 dos blocos recebidos e verificacao fim-a-fim
+     *           contra os hashes enviados pelo remetente no frame FileEnd (arquivo divergente e descartado).
      */
     class FileReceiver {
     public:
@@ -385,6 +531,17 @@ namespace paping::net {
         [[nodiscard]] bool was_last_transfer_rejected() const noexcept { return last_transfer_rejected_; }
         [[nodiscard]] bool is_ram_buffer_clean() const noexcept { return chunk_ram_buffer_.empty(); }
 
+        /**
+         * @brief [US-22] Hashes MD5/SHA256 do ultimo arquivo consolidado com sucesso.
+         */
+        [[nodiscard]] const FileHashes& last_file_hashes() const noexcept { return last_hashes_; }
+
+        /**
+         * @brief [US-22] true se o ultimo arquivo teve seus hashes conferidos contra os enviados
+         * pelo remetente no frame FileEnd (verificacao fim-a-fim bem-sucedida).
+         */
+        [[nodiscard]] bool last_hash_verified() const noexcept { return last_hash_verified_; }
+
     private:
         void clean_receive_buffer() noexcept;
         void remove_partial_file() noexcept;
@@ -413,6 +570,12 @@ namespace paping::net {
         std::uint32_t current_chunk_retries_{0};
         bool transfer_active_{false};
         bool last_transfer_rejected_{false};
+
+        // [US-22] Hash incremental calculado a medida que os chunks validados sao gravados
+        FileHasher hasher_;
+        bool hasher_valid_{false};
+        FileHashes last_hashes_;
+        bool last_hash_verified_{false};
     };
 
 } // namespace paping::net
