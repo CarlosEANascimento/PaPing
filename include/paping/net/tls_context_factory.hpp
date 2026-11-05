@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <string>
 #include <optional>
+#include <vector>
 #include <boost/asio/ssl.hpp>
 
 namespace paping::net{
@@ -11,6 +12,31 @@ namespace paping::net{
         std::filesystem::path cert_path;        // Certificado da entidade (server ou client)
         std::filesystem::path key_path;         // Chave privada da entidade
         std::optional<std::string> expected_cn; // Opcional: Validacao adicional de CN
+    };
+
+    /**
+     * @brief [US-23] Politica de cipher suites TLS 1.3 aceitas (somente AEAD de 128/256 bits).
+     */
+    inline constexpr const char* TLS13_ALLOWED_CIPHERSUITES =
+        "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+
+    /**
+     * @brief [US-23] Relatorio de auditoria do nivel de encriptacao de um contexto TLS.
+     */
+    struct TlsAuditReport {
+        int min_proto_version{0};          // Ex: TLS1_3_VERSION (0x0304)
+        int max_proto_version{0};          // 0 = "maior suportada" no OpenSSL
+        bool legacy_protocols_disabled{false}; // SSLv3, TLS 1.0, 1.1 e 1.2 desativados via SSL_OP_NO_*
+        bool peer_verification_enabled{false}; // SSL_VERIFY_PEER
+        bool fail_if_no_peer_cert{false};      // SSL_VERIFY_FAIL_IF_NO_PEER_CERT (mTLS estrito no servidor)
+        std::vector<std::string> tls13_ciphersuites; // Cipher suites TLS 1.3 habilitadas
+        bool only_aead_ciphersuites{false};     // Todas as suites TLS 1.3 habilitadas pertencem a politica
+        bool tls13_only{false};                 // Resultado final: TLS 1.3 e o UNICO protocolo possivel
+
+        /**
+         * @brief Resumo legivel em uma linha para exibicao no terminal.
+         */
+        [[nodiscard]] std::string summary() const;
     };
 
     class TlsContextFactory {
@@ -26,6 +52,13 @@ namespace paping::net{
          * Exige TLS 1.3, verify_peer, autenticacao mutua com cert/key e ancora estrita na CA privada.
          */
         static boost::asio::ssl::context create_client_context(const TlsConfig& config);
+
+        /**
+         * @brief [US-23] Audita um contexto TLS ja configurado, lendo diretamente do OpenSSL
+         * a versao minima/maxima, as flags de protocolos legados, o modo de verificacao
+         * e as cipher suites TLS 1.3 habilitadas.
+         */
+        [[nodiscard]] static TlsAuditReport audit_context(boost::asio::ssl::context& ctx);
 
     private:
         static void configure_common_tls13(boost::asio::ssl::context& ctx);

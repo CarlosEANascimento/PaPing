@@ -8,6 +8,13 @@
 #include <iostream>
 
 #include <fstream>
+#include <set>
+#include <atomic>
+#include <cstring>
+#include <cctype>
+#include <algorithm>
+#include <iterator>
+#include <openssl/ssl.h>
 #include <paping/common/memory_utils.hpp>
 #include <paping/net/file_transfer.hpp>
 #include <paping/net/tls_context_factory.hpp>
@@ -707,7 +714,7 @@ TEST_F(MtlsTransportTest, Test_US14_ChunkChecksum_SelectiveRetransmissionOnFailu
     auto stats = std::make_shared<paping::net::FileTransferStats>();
     paping::net::TlsClient client(io_ctx, client_ssl);
 
-    client.set_on_connected([&client, &src_file, &stats, chunk_sz](const paping::net::PeerInfo& /*info*/) {
+    client.set_on_connected([&client, &src_file, &stats](const paping::net::PeerInfo& /*info*/) {
         std::string err;
         // Injeta corrupcao PROPOSITAL apenas no chunk de indice 2 na sua 1a tentativa de envio
         auto mutator = [](std::uint32_t chunk_index, std::uint32_t attempt, std::vector<std::uint8_t>& raw_frame) {
@@ -805,7 +812,7 @@ TEST_F(MtlsTransportTest, Test_US14_FileTransfer_ResumeFromByte5000000) {
 
     auto stats = std::make_shared<paping::net::FileTransferStats>();
     paping::net::TlsClient client(io_ctx, client_ssl);
-    client.set_on_connected([&client, &src_file, &stats, disconnect_byte](const paping::net::PeerInfo& /*info*/) {
+    client.set_on_connected([&client, &src_file, &stats](const paping::net::PeerInfo& /*info*/) {
         std::string err;
         // Retoma o envio a partir do offset 5.000.000 (ou seja, enviando do 5.000.001o byte em diante)
         bool started = paping::net::async_send_file(
@@ -1098,3 +1105,706 @@ TEST_F(MtlsTransportTest, Test_US18_NoTemporaryFilesLeftInCache) {
 }
 
 
+
+// =============================================================================
+// Sprint: US-18 (privacidade de nomes), US-22 (hash MD5/SHA256), US-08 (Wi-Fi
+// fechado / sem requisicoes externas) e US-23 (auditoria TLS 1.3 obrigatorio)
+// =============================================================================
+
+namespace sprint_helpers {
+    using Bytes = std::vector<std::uint8_t>;
+
+    // Monta um frame FileStart (0x02) sem offset de retomada
+    Bytes make_file_start(const std::string& name, std::uint64_t total_size) {
+        Bytes frame(1 + sizeof(std::uint64_t) + sizeof(std::uint16_t) + name.size());
+        frame[0] = static_cast<std::uint8_t>(paping::net::FileFrameType::FileStart);
+        std::uint64_t net_size = paping::common::host_to_network64(total_size);
+        std::uint16_t net_len = paping::common::host_to_network16(static_cast<std::uint16_t>(name.size()));
+        std::memcpy(frame.data() + 1, &net_size, sizeof(net_size));
+        std::memcpy(frame.data() + 9, &net_len, sizeof(net_len));
+        std::memcpy(frame.data() + 11, name.data(), name.size());
+        return frame;
+    }
+
+    // Monta um frame FileChunk (0x03) com CRC32 correto
+    Bytes make_file_chunk(std::uint32_t index, std::uint64_t offset, const Bytes& payload) {
+        Bytes frame(17 + payload.size());
+        frame[0] = static_cast<std::uint8_t>(paping::net::FileFrameType::FileChunk);
+        std::uint32_t net_idx = paping::common::host_to_network32(index);
+        std::uint64_t net_off = paping::common::host_to_network64(offset);
+        std::uint32_t net_crc = paping::common::host_to_network32(
+            paping::net::compute_chunk_checksum(payload.data(), payload.size()));
+        std::memcpy(frame.data() + 1, &net_idx, sizeof(net_idx));
+        std::memcpy(frame.data() + 5, &net_off, sizeof(net_off));
+        std::memcpy(frame.data() + 13, &net_crc, sizeof(net_crc));
+        std::memcpy(frame.data() + 17, payload.data(), payload.size());
+        return frame;
+    }
+
+    // Monta um frame FileEnd (0x04): legado (1 byte) ou estendido com MD5 + SHA256 (US-22)
+    Bytes make_file_end(const std::uint8_t* md5 = nullptr, const std::uint8_t* sha256 = nullptr) {
+        Bytes frame{static_cast<std::uint8_t>(paping::net::FileFrameType::FileEnd)};
+        if (md5 != nullptr && sha256 != nullptr) {
+            frame.insert(frame.end(), md5, md5 + paping::net::MD5_DIGEST_BYTES);
+            frame.insert(frame.end(), sha256, sha256 + paping::net::SHA256_DIGEST_BYTES);
+        }
+        return frame;
+    }
+
+    void write_bytes(const std::filesystem::path& path, const Bytes& bytes) {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    void write_text(const std::filesystem::path& path, const std::string& text) {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+} // namespace sprint_helpers
+
+// -----------------------------------------------------------------------------
+// [US-18] Mascaramento de nomes de arquivo (unidade)
+// -----------------------------------------------------------------------------
+TEST(US18_FilenamePrivacyTest, Test_US18_MaskFilename_HidesOriginalNames) {
+    using paping::net::mask_filename;
+    using paping::net::mask_filenames_in_message;
+
+    EXPECT_EQ(mask_filename("relatorio_financeiro_2024.pdf"), "arquivo_***.pdf");
+    EXPECT_EQ(mask_filename("contrato_sigiloso.docx"), "arquivo_***.docx");
+    EXPECT_EQ(mask_filename("foto"), "arquivo_***");
+    EXPECT_EQ(mask_filename("/home/rh/segredos/plano_demissoes.xlsx"), "arquivo_***.xlsx");
+    EXPECT_EQ(mask_filename(".bashrc"), "arquivo_***");
+    // Extensoes longas ou com simbolos poderiam carregar parte do nome: sao ocultadas
+    EXPECT_EQ(mask_filename("dados.projeto_fusao_secreta"), "arquivo_***");
+    EXPECT_EQ(mask_filename("dados.p$f"), "arquivo_***");
+
+    const std::string refused =
+        "[Sistema] Envio Recusado: o destinatario recusou o arquivo 'contrato_sigiloso.docx'. Buffer RAM limpo.";
+    std::string masked = mask_filenames_in_message(refused);
+    EXPECT_EQ(masked.find("contrato_sigiloso"), std::string::npos) << masked;
+    EXPECT_NE(masked.find("'arquivo_***.docx'"), std::string::npos) << masked;
+    EXPECT_NE(masked.find("Envio Recusado"), std::string::npos) << masked;
+
+    // Nomes com apostrofo nao vazam (mascara entre a primeira e a ultima aspa)
+    std::string apostrophe = mask_filenames_in_message("[ERRO] Disco Cheio ao salvar 'joao's notes.pdf'. Abortado.");
+    EXPECT_EQ(apostrophe.find("notes"), std::string::npos) << apostrophe;
+    EXPECT_NE(apostrophe.find("'arquivo_***.pdf'"), std::string::npos) << apostrophe;
+
+    // Mensagens sem nome de arquivo permanecem inalteradas
+    EXPECT_EQ(mask_filenames_in_message("[Sistema] Sala cheia."), "[Sistema] Sala cheia.");
+}
+
+// -----------------------------------------------------------------------------
+// [US-18] Mensagens reais geradas pelo receptor nunca vazam o nome no terminal do servidor
+// -----------------------------------------------------------------------------
+TEST(US18_FilenamePrivacyTest, Test_US18_ServerTerminal_NeverShowsOriginalFilename) {
+    namespace fs = std::filesystem;
+    using namespace sprint_helpers;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us18_server_privacy";
+    fs::path downloads = temp_root / "Downloads";
+    fs::remove_all(temp_root);
+    fs::create_directories(downloads);
+
+    const std::string secret_name = "folha_pagamento_diretoria.xlsx";
+    Bytes payload(8 * 1024, 0x42);
+
+    std::vector<std::string> raw_messages;    // O que o receptor produz internamente
+    std::vector<std::string> server_terminal; // O que o servidor exibe (mesma regra do main.cpp)
+
+    // Cenario A: admin do servidor recusa o arquivo ("N") apos o prompt
+    {
+        paping::net::FileReceiver receiver(downloads, true);
+        receiver.set_on_file_accept([&](const std::string& filename, std::uint64_t /*bytes*/) -> bool {
+            raw_messages.push_back(filename);
+            server_terminal.push_back("[Y/N] Aceitar " + paping::net::mask_filename(filename) + "?");
+            return false;
+        });
+        receiver.set_on_file_error([&](const std::string& msg) {
+            raw_messages.push_back(msg);
+            server_terminal.push_back(paping::net::mask_filenames_in_message(msg));
+        });
+        receiver.handle_frame(nullptr, make_file_start(secret_name, payload.size()));
+        receiver.handle_frame(nullptr, make_file_chunk(0, 0, payload));
+        receiver.handle_frame(nullptr, make_file_end());
+        EXPECT_TRUE(receiver.was_last_transfer_rejected());
+    }
+
+    // Cenario B: servidor sem espaco em disco ("Disco Cheio")
+    {
+        paping::net::FileReceiver receiver(downloads, true);
+        receiver.set_space_query_fn([](const fs::path&) -> std::uint64_t { return 0; });
+        receiver.set_on_file_error([&](const std::string& msg) {
+            raw_messages.push_back(msg);
+            server_terminal.push_back(paping::net::mask_filenames_in_message(msg));
+        });
+        receiver.handle_frame(nullptr, make_file_start(secret_name, payload.size()));
+    }
+
+    ASSERT_EQ(server_terminal.size(), 3u);
+
+    // Prova de que o teste e significativo: internamente o nome original existe
+    bool raw_contains_name = std::any_of(raw_messages.begin(), raw_messages.end(), [](const std::string& m) {
+        return m.find("folha_pagamento") != std::string::npos;
+    });
+    EXPECT_TRUE(raw_contains_name);
+
+    // Mas nenhuma linha exibida no terminal do servidor revela o nome original
+    for (const auto& line : server_terminal) {
+        EXPECT_EQ(line.find("folha_pagamento"), std::string::npos) << "Vazamento: " << line;
+        EXPECT_NE(line.find("arquivo_***.xlsx"), std::string::npos) << line;
+    }
+    EXPECT_FALSE(fs::exists(downloads / secret_name));
+    EXPECT_FALSE(paping::net::has_residual_temp_files(downloads));
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-22] Rotina de Hash MD5/SHA256: vetores de teste oficiais e calculo incremental
+// -----------------------------------------------------------------------------
+TEST(US22_HashRoutineTest, Test_US22_MD5_SHA256_KnownVectors) {
+    namespace fs = std::filesystem;
+    using namespace sprint_helpers;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us22_vectors";
+    fs::remove_all(temp_root);
+    fs::create_directories(temp_root);
+
+    fs::path abc_file = temp_root / "abc.txt";
+    fs::path empty_file = temp_root / "vazio.bin";
+    write_text(abc_file, "abc");
+    write_text(empty_file, "");
+
+    // Vetores oficiais (RFC 1321 e FIPS 180-2)
+    std::string err;
+    EXPECT_EQ(paping::net::compute_file_md5(abc_file, err), "900150983cd24fb0d6963f7d28e17f72");
+    EXPECT_EQ(paping::net::compute_file_sha256(abc_file, err),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(paping::net::compute_file_md5(empty_file, err), "d41d8cd98f00b204e9800998ecf8427e");
+    EXPECT_EQ(paping::net::compute_file_sha256(empty_file, err),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+    // Calculo incremental (em pedacos) deve ser identico ao calculo do arquivo inteiro
+    paping::net::FileHasher hasher;
+    ASSERT_TRUE(hasher.reset());
+    const std::uint8_t a[] = {'a'};
+    const std::uint8_t bc[] = {'b', 'c'};
+    hasher.update(a, sizeof(a));
+    hasher.update(bc, sizeof(bc));
+    EXPECT_EQ(hasher.bytes_hashed(), 3u);
+    auto incremental = hasher.finalize();
+    EXPECT_EQ(incremental.md5, "900150983cd24fb0d6963f7d28e17f72");
+    EXPECT_EQ(incremental.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // Arquivo maior que o bloco de leitura (3 MB + 123 bytes) hashado em pedacos de tamanho irregular
+    Bytes big(3 * 1024 * 1024 + 123);
+    for (std::size_t i = 0; i < big.size(); ++i) {
+        big[i] = static_cast<std::uint8_t>((i * 97 + 31) & 0xFF);
+    }
+    fs::path big_file = temp_root / "grande.bin";
+    write_bytes(big_file, big);
+
+    paping::net::FileHashes whole;
+    ASSERT_TRUE(paping::net::compute_file_hashes(big_file, whole, err)) << err;
+    EXPECT_EQ(whole.md5.size(), 32u);
+    EXPECT_EQ(whole.sha256.size(), 64u);
+
+    ASSERT_TRUE(hasher.reset());
+    for (std::size_t off = 0; off < big.size(); off += 7777) {
+        hasher.update(big.data() + off, std::min<std::size_t>(7777, big.size() - off));
+    }
+    auto pieces = hasher.finalize();
+    EXPECT_EQ(pieces.md5, whole.md5);
+    EXPECT_EQ(pieces.sha256, whole.sha256);
+
+    // Arquivo inexistente: hash vazio e mensagem de erro amigavel
+    err.clear();
+    EXPECT_TRUE(paping::net::compute_file_sha256(temp_root / "nao_existe.pdf", err).empty());
+    EXPECT_FALSE(err.empty());
+
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-22] Verificacao fim-a-fim: hash divergente descarta o arquivo antes do prompt
+// -----------------------------------------------------------------------------
+TEST(US22_HashRoutineTest, Test_US22_HashMismatch_FileDiscarded_BeforePrompt) {
+    namespace fs = std::filesystem;
+    using namespace sprint_helpers;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us22_mismatch";
+    fs::path downloads = temp_root / "Downloads";
+    fs::remove_all(temp_root);
+    fs::create_directories(downloads);
+
+    Bytes part1(20 * 1024), part2(20 * 1024);
+    for (std::size_t i = 0; i < part1.size(); ++i) {
+        part1[i] = static_cast<std::uint8_t>((i * 13 + 5) & 0xFF);
+        part2[i] = static_cast<std::uint8_t>((i * 17 + 11) & 0xFF);
+    }
+    const std::uint64_t total = part1.size() + part2.size();
+
+    // Digests corretos calculados como faria o remetente
+    std::uint8_t md5[paping::net::MD5_DIGEST_BYTES] = {0};
+    std::uint8_t sha[paping::net::SHA256_DIGEST_BYTES] = {0};
+    {
+        paping::net::FileHasher h;
+        ASSERT_TRUE(h.reset());
+        h.update(part1.data(), part1.size());
+        h.update(part2.data(), part2.size());
+        ASSERT_TRUE(h.finalize_raw(md5, sha));
+    }
+    const std::string expected_md5 = paping::net::bytes_to_hex(md5, sizeof(md5));
+    const std::string expected_sha = paping::net::bytes_to_hex(sha, sizeof(sha));
+
+    auto feed = [&](paping::net::FileReceiver& r, const std::string& name, const Bytes& end_frame) {
+        r.handle_frame(nullptr, make_file_start(name, total));
+        r.handle_frame(nullptr, make_file_chunk(0, 0, part1));
+        r.handle_frame(nullptr, make_file_chunk(1, part1.size(), part2));
+        r.handle_frame(nullptr, end_frame);
+    };
+
+    // Caso 1: SHA256 adulterado -> arquivo descartado, prompt [Y/N] nem chega a ser exibido
+    {
+        std::uint8_t bad_sha[paping::net::SHA256_DIGEST_BYTES];
+        std::memcpy(bad_sha, sha, sizeof(sha));
+        bad_sha[0] ^= 0xFF;
+
+        paping::net::FileReceiver receiver(downloads, true);
+        bool prompt_called = false;
+        std::string error_msg;
+        receiver.set_on_file_accept([&](const std::string&, std::uint64_t) -> bool { prompt_called = true; return true; });
+        receiver.set_on_file_error([&](const std::string& m) { error_msg = m; });
+
+        feed(receiver, "laudo_adulterado.pdf", make_file_end(md5, bad_sha));
+
+        EXPECT_FALSE(prompt_called);
+        EXPECT_NE(error_msg.find("Falha de integridade"), std::string::npos) << error_msg;
+        EXPECT_FALSE(fs::exists(downloads / "laudo_adulterado.pdf"));
+        EXPECT_FALSE(paping::net::has_residual_temp_files(downloads));
+        EXPECT_FALSE(receiver.last_hash_verified());
+        EXPECT_TRUE(receiver.is_ram_buffer_clean());
+    }
+
+    // Caso 2: digests corretos -> arquivo salvo e hash conferido com o remetente
+    {
+        paping::net::FileReceiver receiver(downloads, true);
+        bool completed = false;
+        receiver.set_on_file_completed([&](const fs::path&, std::uint64_t) { completed = true; });
+        feed(receiver, "laudo_integro.pdf", make_file_end(md5, sha));
+
+        EXPECT_TRUE(completed);
+        EXPECT_TRUE(receiver.last_hash_verified());
+        EXPECT_EQ(receiver.last_file_hashes().md5, expected_md5);
+        EXPECT_EQ(receiver.last_file_hashes().sha256, expected_sha);
+
+        std::string err;
+        EXPECT_EQ(paping::net::compute_file_sha256(downloads / "laudo_integro.pdf", err), expected_sha);
+    }
+
+    // Caso 3: remetente legado (FileEnd de 1 byte) continua compativel; hash e calculado localmente
+    {
+        paping::net::FileReceiver receiver(downloads, true);
+        bool completed = false;
+        receiver.set_on_file_completed([&](const fs::path&, std::uint64_t) { completed = true; });
+        feed(receiver, "laudo_legado.pdf", make_file_end());
+
+        EXPECT_TRUE(completed);
+        EXPECT_FALSE(receiver.last_hash_verified());
+        EXPECT_EQ(receiver.last_file_hashes().sha256, expected_sha);
+    }
+
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-08] Transferencia de PDF em rede local fechada (sem internet) com integridade total
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US08_PDFTransfer_ClosedWiFi_BinaryIntegrity) {
+    namespace fs = std::filesystem;
+    using namespace sprint_helpers;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us08_pdf";
+    fs::path src_dir = temp_root / "src";
+    fs::path downloads = temp_root / "Downloads";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(downloads);
+
+    // PDF realista: cabecalho, objetos, stream binario comprimido (~512 KB), xref, trailer e %%EOF
+    const std::string pdf_head =
+        "%PDF-1.7\n%\xE2\xE3\xCF\xD3\n"
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n"
+        "4 0 obj\n<< /Length 524288 /Filter /FlateDecode >>\nstream\n";
+    const std::string pdf_tail =
+        "\nendstream\nendobj\n"
+        "xref\n0 5\n0000000000 65535 f \n"
+        "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+
+    Bytes pdf(pdf_head.begin(), pdf_head.end());
+    std::uint32_t lcg = 0x1234ABCDu;
+    for (std::size_t i = 0; i < 512 * 1024; ++i) {
+        lcg = lcg * 1664525u + 1013904223u; // bytes pseudo-aleatorios cobrindo 0x00..0xFF
+        pdf.push_back(static_cast<std::uint8_t>(lcg >> 24));
+    }
+    pdf.insert(pdf.end(), pdf_tail.begin(), pdf_tail.end());
+
+    fs::path src_pdf = src_dir / "manual_tecnico.pdf";
+    write_bytes(src_pdf, pdf);
+
+    paping::net::FileHashes source_hashes;
+    std::string err;
+    ASSERT_TRUE(paping::net::compute_file_hashes(src_pdf, source_hashes, err)) << err;
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    std::promise<paping::net::PeerInfo> peer_promise;
+    auto peer_future = peer_promise.get_future();
+    server.set_on_peer_connected([&peer_promise](std::shared_ptr<paping::net::TlsSession>, const paping::net::PeerInfo& info) {
+        peer_promise.set_value(info);
+    });
+
+    paping::net::FileReceiver receiver(downloads, true);
+    std::string prompted_name;
+    std::uint64_t prompted_size = 0;
+    receiver.set_on_file_accept([&](const std::string& name, std::uint64_t bytes) -> bool {
+        prompted_name = name;
+        prompted_size = bytes;
+        return true; // Destinatario aceita ("Y")
+    });
+
+    std::promise<fs::path> saved_promise;
+    auto saved_future = saved_promise.get_future();
+    receiver.set_on_file_completed([&saved_promise](const fs::path& p, std::uint64_t) { saved_promise.set_value(p); });
+
+    server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        receiver.handle_frame(session, data);
+    });
+
+    auto stats = std::make_shared<paping::net::FileTransferStats>();
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&client, &src_pdf, &stats](const paping::net::PeerInfo&) {
+        std::string send_err;
+        bool started = paping::net::async_send_file(client.session(), src_pdf, send_err, {}, 64 * 1024, 0, {}, stats);
+        EXPECT_TRUE(started) << send_err;
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    // Endereco local: a transferencia ocorre inteiramente dentro da rede fechada, sem internet
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(peer_future.wait_for(3s), std::future_status::ready);
+    auto peer = peer_future.get();
+    EXPECT_EQ(peer.ip, "127.0.0.1");
+    EXPECT_EQ(peer.tls_version, "TLSv1.3");
+
+    ASSERT_EQ(saved_future.wait_for(10s), std::future_status::ready);
+    fs::path saved = saved_future.get();
+
+    // Prompt interativo (US-17) recebeu nome e tamanho corretos
+    EXPECT_EQ(prompted_name, "manual_tecnico.pdf");
+    EXPECT_EQ(prompted_size, pdf.size());
+
+    // PDF salvo em Downloads, identico byte a byte, com estrutura PDF preservada
+    EXPECT_EQ(saved, downloads / "manual_tecnico.pdf");
+    Bytes received;
+    ASSERT_TRUE(paping::net::read_binary_file(saved, received, err)) << err;
+    ASSERT_EQ(received.size(), pdf.size());
+    EXPECT_EQ(received, pdf);
+    EXPECT_EQ(std::string(received.begin(), received.begin() + 5), "%PDF-");
+    EXPECT_EQ(std::string(received.end() - 6, received.end()), "%%EOF\n");
+
+    // Integridade fim-a-fim (US-22): remetente, receptor e arquivo original possuem os mesmos hashes
+    EXPECT_TRUE(receiver.last_hash_verified());
+    EXPECT_EQ(stats->hashes.md5, source_hashes.md5);
+    EXPECT_EQ(stats->hashes.sha256, source_hashes.sha256);
+    EXPECT_EQ(receiver.last_file_hashes().md5, source_hashes.md5);
+    EXPECT_EQ(receiver.last_file_hashes().sha256, source_hashes.sha256);
+    EXPECT_FALSE(paping::net::has_residual_temp_files(downloads));
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-08] Nenhuma requisicao externa na inicializacao
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US08_NoExternalRequestsOnStartup) {
+    namespace fs = std::filesystem;
+
+    // 1. Auditoria dinamica: inicializar contextos, cliente e servidor nao agenda nenhuma operacao de rede
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    // Nenhuma resolucao DNS ou conexao foi enfileirada: so ocorrem por acao explicita do usuario
+    EXPECT_EQ(io_ctx.poll(), 0u);
+    EXPECT_FALSE(client.is_connected());
+    EXPECT_EQ(client.session(), nullptr);
+
+    io_ctx.restart();
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    EXPECT_TRUE(server.is_listening());
+    // Apenas o accept passivo fica pendente; nenhum handler executa sem um peer da LAN chegar
+    EXPECT_EQ(io_ctx.run_for(200ms), 0u);
+    server.stop();
+    io_ctx.restart();
+    io_ctx.poll(); // drena o accept abortado
+
+    // 2. Auditoria estatica: o codigo de producao nao contem nenhuma API/endereco de requisicao externa
+    fs::path project_root = certs_dir.parent_path().parent_path().parent_path();
+    ASSERT_TRUE(fs::exists(project_root / "src" / "main.cpp")) << project_root.string();
+
+    const std::vector<std::string> forbidden = {
+        "http://", "https://", "curl", "winhttp", "internetopen", "urldownloadtofile",
+        "gethostbyname", "getaddrinfo", "boost/beast", "nsurlsession", "8.8.8.8", "1.1.1.1"
+    };
+
+    std::size_t scanned = 0;
+    for (const auto& dir : {project_root / "src", project_root / "include"}) {
+        for (const auto& entry : fs::recursive_directory_iterator(dir)) {
+            if (!entry.is_regular_file()) continue;
+            auto ext = entry.path().extension().string();
+            if (ext != ".cpp" && ext != ".hpp" && ext != ".h") continue;
+
+            std::ifstream ifs(entry.path(), std::ios::binary);
+            std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            std::transform(content.begin(), content.end(), content.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            ++scanned;
+
+            for (const auto& token : forbidden) {
+                EXPECT_EQ(content.find(token), std::string::npos)
+                    << "Requisicao externa suspeita '" << token << "' em " << entry.path().string();
+            }
+
+            // Resolucao de nomes so pode existir no cliente (acionado pelo usuario ao digitar o IP do servidor)
+            if (content.find("async_resolve") != std::string::npos) {
+                EXPECT_EQ(entry.path().filename(), "tls_client.cpp") << entry.path().string();
+            }
+        }
+    }
+    EXPECT_GE(scanned, 10u);
+}
+
+// -----------------------------------------------------------------------------
+// [US-23] Auditoria do contexto: TLS 1.3 e o unico protocolo possivel
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US23_TLS13_ContextAudit_Approved) {
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    const std::set<std::string> allowed = {
+        "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256"
+    };
+
+    auto server_report = paping::net::TlsContextFactory::audit_context(server_ssl);
+    auto client_report = paping::net::TlsContextFactory::audit_context(client_ssl);
+
+    for (const auto* report : {&server_report, &client_report}) {
+        EXPECT_TRUE(report->tls13_only) << report->summary();
+        EXPECT_EQ(report->min_proto_version, TLS1_3_VERSION);
+        EXPECT_EQ(report->max_proto_version, TLS1_3_VERSION);
+        EXPECT_TRUE(report->legacy_protocols_disabled);
+        EXPECT_TRUE(report->peer_verification_enabled);
+        EXPECT_TRUE(report->only_aead_ciphersuites);
+        ASSERT_FALSE(report->tls13_ciphersuites.empty());
+        for (const auto& suite : report->tls13_ciphersuites) {
+            EXPECT_TRUE(allowed.count(suite) == 1) << "Cipher fora da politica: " << suite;
+        }
+        EXPECT_NE(report->summary().find("APROVADO"), std::string::npos);
+    }
+    // mTLS estrito: o servidor recusa clientes sem certificado
+    EXPECT_TRUE(server_report.fail_if_no_peer_cert);
+}
+
+// -----------------------------------------------------------------------------
+// [US-23] Sessao real negocia TLS 1.3 com cipher AEAD nos dois lados
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US23_NegotiatedSession_IsTLS13_WithAEADCipher) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    std::promise<paping::net::PeerInfo> server_side, client_side;
+    auto fut_server = server_side.get_future();
+    auto fut_client = client_side.get_future();
+
+    server.set_on_peer_connected([&server_side](std::shared_ptr<paping::net::TlsSession>, const paping::net::PeerInfo& info) {
+        server_side.set_value(info);
+    });
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&client_side](const paping::net::PeerInfo& info) { client_side.set_value(info); });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(fut_server.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(fut_client.wait_for(3s), std::future_status::ready);
+    auto s = fut_server.get();
+    auto c = fut_client.get();
+
+    const std::set<std::string> allowed = {
+        "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256"
+    };
+    EXPECT_EQ(s.tls_version, "TLSv1.3");
+    EXPECT_EQ(c.tls_version, "TLSv1.3");
+    EXPECT_TRUE(allowed.count(s.cipher_suite) == 1) << s.cipher_suite;
+    EXPECT_EQ(s.cipher_suite, c.cipher_suite);
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
+
+// -----------------------------------------------------------------------------
+// [US-23] Cliente legado TLS 1.2 (mesmo com certificado valido) e rejeitado; servidor segue ativo
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US23_TLS12_Client_Rejected_ServerSurvives) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    std::promise<bool> rejected;
+    auto fut_rejected = rejected.get_future();
+    std::atomic<bool> rejected_set{false};
+    server.set_on_handshake_failed([&](const boost::system::error_code&, const boost::asio::ip::tcp::endpoint&) {
+        if (!rejected_set.exchange(true)) rejected.set_value(true);
+    });
+    server.set_on_data_received([](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>&) {
+        session->send("PONG TLS13");
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+
+    // Cliente legado restrito a TLS 1.2, com certificado assinado pela CA correta
+    boost::asio::io_context legacy_io;
+    boost::asio::ssl::context legacy_ctx(boost::asio::ssl::context::tls_client);
+    ASSERT_EQ(SSL_CTX_set_min_proto_version(legacy_ctx.native_handle(), TLS1_2_VERSION), 1);
+    ASSERT_EQ(SSL_CTX_set_max_proto_version(legacy_ctx.native_handle(), TLS1_2_VERSION), 1);
+    legacy_ctx.load_verify_file(ca_cert.string());
+    legacy_ctx.use_certificate_chain_file(client_cert.string());
+    legacy_ctx.use_private_key_file(client_key.string(), boost::asio::ssl::context::pem);
+    legacy_ctx.set_verify_mode(boost::asio::ssl::verify_peer);
+
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> legacy_stream(legacy_io, legacy_ctx);
+    boost::system::error_code ec;
+    legacy_stream.lowest_layer().connect(
+        boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), port), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    legacy_stream.handshake(boost::asio::ssl::stream_base::client, ec);
+    EXPECT_TRUE(ec) << "Handshake TLS 1.2 NAO deveria ser aceito";
+
+    ASSERT_EQ(fut_rejected.wait_for(3s), std::future_status::ready);
+    EXPECT_TRUE(server.is_listening());
+    legacy_stream.lowest_layer().close(ec);
+
+    // O servidor continua atendendo normalmente clientes TLS 1.3 legitimos
+    std::promise<std::string> legit;
+    auto fut_legit = legit.get_future();
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&client](const paping::net::PeerInfo&) { client.send("PING"); });
+    client.set_on_data_received([&legit](const std::vector<std::uint8_t>& data) {
+        legit.set_value(std::string(data.begin(), data.end()));
+    });
+    client.async_connect("127.0.0.1", port);
+    ASSERT_EQ(fut_legit.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(fut_legit.get(), "PONG TLS13");
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
+
+// -----------------------------------------------------------------------------
+// [US-23] Cliente PaPing recusa servidor que so oferece TLS 1.2 (downgrade bloqueado)
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US23_TLS12_Server_RejectedByClient) {
+    // Servidor legado restrito a TLS 1.2 com certificado valido da CA
+    boost::asio::io_context legacy_io;
+    boost::asio::ssl::context legacy_ctx(boost::asio::ssl::context::tls_server);
+    ASSERT_EQ(SSL_CTX_set_min_proto_version(legacy_ctx.native_handle(), TLS1_2_VERSION), 1);
+    ASSERT_EQ(SSL_CTX_set_max_proto_version(legacy_ctx.native_handle(), TLS1_2_VERSION), 1);
+    legacy_ctx.load_verify_file(ca_cert.string());
+    legacy_ctx.use_certificate_chain_file(server_cert.string());
+    legacy_ctx.use_private_key_file(server_key.string(), boost::asio::ssl::context::pem);
+
+    boost::asio::ip::tcp::acceptor acceptor(
+        legacy_io, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+    std::uint16_t port = acceptor.local_endpoint().port();
+
+    std::promise<bool> legacy_handshake_ok;
+    auto fut_legacy = legacy_handshake_ok.get_future();
+    std::thread legacy_thread([&]() {
+        boost::asio::ssl::stream<boost::asio::ip::tcp::socket> stream(legacy_io, legacy_ctx);
+        boost::system::error_code aec;
+        acceptor.accept(stream.lowest_layer(), aec);
+        if (aec) {
+            legacy_handshake_ok.set_value(false);
+            return;
+        }
+        boost::system::error_code hec;
+        stream.handshake(boost::asio::ssl::stream_base::server, hec);
+        legacy_handshake_ok.set_value(!hec);
+        stream.lowest_layer().close(hec);
+    });
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+    paping::net::TlsClient client(io_ctx, client_ssl);
+
+    std::promise<bool> client_failed;
+    auto fut_failed = client_failed.get_future();
+    std::atomic<bool> failed_set{false};
+    std::atomic<bool> connected{false};
+    client.set_on_handshake_failed([&](const boost::system::error_code&, const boost::asio::ip::tcp::endpoint&) {
+        if (!failed_set.exchange(true)) client_failed.set_value(true);
+    });
+    client.set_on_connected([&connected](const paping::net::PeerInfo&) { connected.store(true); });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port, 2000ms);
+
+    ASSERT_EQ(fut_failed.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(fut_failed.get());
+    EXPECT_FALSE(connected.load());
+    EXPECT_FALSE(client.is_connected());
+
+    ASSERT_EQ(fut_legacy.wait_for(5s), std::future_status::ready);
+    EXPECT_FALSE(fut_legacy.get()) << "O servidor TLS 1.2 nao deveria completar o handshake";
+
+    client.disconnect();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    if (legacy_thread.joinable()) legacy_thread.join();
+}

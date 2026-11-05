@@ -38,7 +38,20 @@ namespace paping::net {
                 }
                 X509_free(cert);
             }
+
+            // [US-23] Registra a versao do protocolo e a cipher suite efetivamente negociadas
+            const char* version = SSL_get_version(ssl);
+            peer_info_.tls_version = version ? version : "";
+            const SSL_CIPHER* cipher = SSL_get_current_cipher(ssl);
+            const char* cipher_name = cipher ? SSL_CIPHER_get_name(cipher) : nullptr;
+            peer_info_.cipher_suite = cipher_name ? cipher_name : "";
         }
+    }
+
+    bool TlsSession::is_negotiated_tls13() const {
+        // native_handle() nao e const no Boost.Asio; a consulta abaixo e somente leitura
+        SSL* ssl = const_cast<SocketType&>(stream_).native_handle();
+        return ssl != nullptr && SSL_version(ssl) == TLS1_3_VERSION;
     }
 
     void TlsSession::start_server_handshake() {
@@ -46,6 +59,16 @@ namespace paping::net {
         stream_.async_handshake(
             boost::asio::ssl::stream_base::server,
             [this, self](const boost::system::error_code& ec) {
+                if (!ec && !is_negotiated_tls13()) {
+                    // [US-23] Encriptacao TLS 1.3 obrigatoria: qualquer outra versao e derrubada
+                    std::cerr << "[mTLS Audit] Sessao rejeitada: protocolo negociado diferente de TLS 1.3 ("
+                              << remote_endpoint_.address().to_string() << ")" << std::endl;
+                    if (on_handshake_failed_) {
+                        on_handshake_failed_(boost::asio::error::no_protocol_option, remote_endpoint_);
+                    }
+                    close();
+                    return;
+                }
                 if (!ec) {
                     extract_peer_info();
                     if (on_connected_) {
@@ -71,6 +94,16 @@ namespace paping::net {
         stream_.async_handshake(
             boost::asio::ssl::stream_base::client,
             [this, self](const boost::system::error_code& ec) {
+                if (!ec && !is_negotiated_tls13()) {
+                    // [US-23] Encriptacao TLS 1.3 obrigatoria tambem no lado cliente
+                    std::cerr << "[mTLS Audit] Conexao abortada: servidor negociou protocolo diferente de TLS 1.3."
+                              << std::endl;
+                    if (on_handshake_failed_) {
+                        on_handshake_failed_(boost::asio::error::no_protocol_option, remote_endpoint_);
+                    }
+                    close();
+                    return;
+                }
                 if (!ec) {
                     extract_peer_info();
                     if (on_connected_) {
