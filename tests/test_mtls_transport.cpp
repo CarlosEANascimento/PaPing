@@ -16,6 +16,7 @@
 #include <iterator>
 #include <openssl/ssl.h>
 #include <paping/common/memory_utils.hpp>
+#include <paping/common/alias_resolver.hpp>
 #include <paping/net/file_transfer.hpp>
 #include <paping/net/tls_context_factory.hpp>
 #include <paping/net/tls_session.hpp>
@@ -1808,3 +1809,43 @@ TEST_F(MtlsTransportTest, Test_US23_TLS12_Server_RejectedByClient) {
     if (runner.joinable()) runner.join();
     if (legacy_thread.joinable()) legacy_thread.join();
 }
+
+// -----------------------------------------------------------------------------
+// [US-03] Teste 1: Se o input for um IP literal valido, nao consulta JSON
+// -----------------------------------------------------------------------------
+TEST(AliasResolverTest, ValidIP_ReturnsDirectlyWithoutJson) {
+    EXPECT_TRUE(paping::common::is_valid_ip_address("192.168.1.10"));
+    EXPECT_TRUE(paping::common::is_valid_ip_address("127.0.0.1"));
+    EXPECT_TRUE(paping::common::is_valid_ip_address("::1"));
+
+    EXPECT_EQ(paping::common::resolve_alias_or_ip("192.168.1.10"), "192.168.1.10");
+    EXPECT_EQ(paping::common::resolve_alias_or_ip("  10.0.0.1  "), "10.0.0.1");
+}
+
+// -----------------------------------------------------------------------------
+// [US-03] Teste 2: Resolucao de nome/alias via arquivo JSON
+// -----------------------------------------------------------------------------
+TEST(AliasResolverTest, ResolvesAliasFromJsonFile) {
+    namespace fs = std::filesystem;
+    fs::path temp_json = fs::temp_directory_path() / "test_aliases_paping.json";
+
+    {
+        std::ofstream out(temp_json);
+        out << "{\n"
+            << "  \"Lap\": \"192.168.1.15\",\n"
+            << "  \"NAS_Storage\": \"192.168.1.200\",\n"
+            << "  \"Lab\": \"10.0.1.5\"\n"
+            << "}\n";
+    }
+
+    EXPECT_FALSE(paping::common::is_valid_ip_address("Lap"));
+    EXPECT_EQ(paping::common::resolve_alias_or_ip("Lap", temp_json.string()), "192.168.1.15");
+    EXPECT_EQ(paping::common::resolve_alias_or_ip("  NAS_Storage  ", temp_json.string()), "192.168.1.200");
+    EXPECT_EQ(paping::common::resolve_alias_or_ip("Lab", temp_json.string()), "10.0.1.5");
+
+    // Alias nao cadastrado retorna o proprio input como fallback
+    EXPECT_EQ(paping::common::resolve_alias_or_ip("Desconhecido", temp_json.string()), "Desconhecido");
+
+    fs::remove(temp_json);
+}
+

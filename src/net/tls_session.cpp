@@ -4,13 +4,54 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <mstcpip.h>
+#else
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 namespace paping::net {
+    // [US-10] Otimizacao para execucao no Linux/NAS: Keep-alive persistente nativo no kernel
+    static void configure_tcp_keepalive_options(boost::asio::ip::tcp::socket::native_handle_type native_sock) {
+#if defined(_WIN32)
+        struct tcp_keepalive keepalive_opts;
+        keepalive_opts.onoff = 1;
+        keepalive_opts.keepalivetime = 60000;     // 60s antes do 1o probe
+        keepalive_opts.keepaliveinterval = 10000; // 10s entre probes
+        DWORD bytes_returned = 0;
+        WSAIoctl(
+            native_sock,
+            SIO_KEEPALIVE_VALS,
+            &keepalive_opts,
+            sizeof(keepalive_opts),
+            nullptr,
+            0,
+            &bytes_returned,
+            nullptr,
+            nullptr
+        );
+#elif defined(__linux__)
+        int idle = 60;      // TCP_KEEPIDLE: 60s de inatividade antes do 1o probe
+        int interval = 10;  // TCP_KEEPINTVL: 10s entre cada probe
+        int count = 5;      // TCP_KEEPCNT: 5 falhas consecutivas antes de derrubar o socket
+        setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+        setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+        setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#endif
+    }
+
     TlsSession::TlsSession(boost::asio::ip::tcp::socket socket, boost::asio::ssl::context& ssl_ctx)
         : stream_(std::move(socket), ssl_ctx) {
         boost::system::error_code ec;
         // Otimizacao: tcp::no_delay para latencia < 100ms
         stream_.lowest_layer().set_option(boost::asio::ip::tcp::no_delay(true), ec);
+
+        // [US-10] Habilita SO_KEEPALIVE via Boost.Asio e ajusta os parametros nativos do SO
         stream_.lowest_layer().set_option(boost::asio::socket_base::keep_alive(true), ec);
+        configure_tcp_keepalive_options(stream_.lowest_layer().native_handle());
+
         remote_endpoint_ = stream_.lowest_layer().remote_endpoint(ec);
     }
 
