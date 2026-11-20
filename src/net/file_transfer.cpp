@@ -2,8 +2,11 @@
 #include <paping/common/memory_utils.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <iostream>
+
+#include <openssl/evp.h>
 
 namespace paping::net {
 
@@ -106,6 +109,218 @@ namespace paping::net {
             }
         }
         return false;
+    }
+
+    // ============================================================================
+    // Privacidade de Nomes de Arquivo no Terminal do Servidor (US-18)
+    // ============================================================================
+
+    std::string mask_filename(const std::string& filename) {
+        static const std::string kMaskedBase = "arquivo_***";
+
+        // Considera apenas o nome base (descarta eventuais diretorios do caminho)
+        std::filesystem::path base_name = std::filesystem::path(filename).filename();
+        std::string ext = base_name.extension().string(); // inclui o ponto, ex: ".pdf"
+
+        // Extensao so e exibida se for curta e estritamente alfanumerica (ex: .pdf, .docx, .mp4).
+        // Extensoes longas ou com simbolos poderiam carregar parte do nome original.
+        constexpr std::size_t kMaxExtChars = 8;
+        if (ext.size() < 2 || ext.size() - 1 > kMaxExtChars) {
+            return kMaskedBase;
+        }
+        for (std::size_t i = 1; i < ext.size(); ++i) {
+            if (std::isalnum(static_cast<unsigned char>(ext[i])) == 0) {
+                return kMaskedBase;
+            }
+        }
+        return kMaskedBase + ext;
+    }
+
+    std::string mask_filenames_in_message(const std::string& message) {
+        auto first = message.find('\'');
+        auto last = message.rfind('\'');
+        if (first == std::string::npos || last == std::string::npos || last <= first) {
+            return message;
+        }
+        std::string quoted = message.substr(first + 1, last - first - 1);
+        if (quoted.empty()) {
+            return message;
+        }
+        return message.substr(0, first + 1) + mask_filename(quoted) + message.substr(last);
+    }
+
+    // ============================================================================
+    // Hashes MD5/SHA256 no Carregamento (US-22) — OpenSSL EVP API
+    // ============================================================================
+
+    namespace {
+        // Bloco de leitura usado para hashing de arquivos em disco (baixo uso de RAM)
+        constexpr std::size_t HASH_READ_BLOCK_SIZE = 1024 * 1024; // 1 MB
+    } // namespace
+
+    struct FileHasher::Impl {
+        EVP_MD_CTX* md5_ctx{nullptr};
+        EVP_MD_CTX* sha256_ctx{nullptr};
+
+        Impl() : md5_ctx(EVP_MD_CTX_new()), sha256_ctx(EVP_MD_CTX_new()) {}
+        ~Impl() {
+            EVP_MD_CTX_free(md5_ctx);
+            EVP_MD_CTX_free(sha256_ctx);
+        }
+        Impl(const Impl&) = delete;
+        Impl& operator=(const Impl&) = delete;
+    };
+
+    FileHasher::FileHasher() : impl_(std::make_unique<Impl>()) {
+        (void)reset();
+    }
+
+    FileHasher::~FileHasher() = default;
+
+    bool FileHasher::reset() noexcept {
+        bytes_hashed_ = 0;
+        active_ = false;
+        if (!impl_ || impl_->md5_ctx == nullptr || impl_->sha256_ctx == nullptr) {
+            return false;
+        }
+        if (EVP_DigestInit_ex(impl_->md5_ctx, EVP_md5(), nullptr) != 1) {
+            return false;
+        }
+        if (EVP_DigestInit_ex(impl_->sha256_ctx, EVP_sha256(), nullptr) != 1) {
+            return false;
+        }
+        active_ = true;
+        return true;
+    }
+
+    void FileHasher::update(const std::uint8_t* data, std::size_t length) noexcept {
+        if (!active_ || data == nullptr || length == 0) {
+            return;
+        }
+        if (EVP_DigestUpdate(impl_->md5_ctx, data, length) != 1 ||
+            EVP_DigestUpdate(impl_->sha256_ctx, data, length) != 1) {
+            active_ = false;
+            return;
+        }
+        bytes_hashed_ += length;
+    }
+
+    bool FileHasher::update_from_file(const std::filesystem::path& filepath, std::uint64_t length, std::string& out_error) {
+        if (!active_) {
+            out_error = "Calculadora de hash nao inicializada.";
+            return false;
+        }
+        if (length == 0) {
+            return true;
+        }
+
+        std::FILE* fp = std::fopen(filepath.string().c_str(), "rb");
+        if (fp == nullptr) {
+            out_error = "Nao foi possivel abrir o arquivo para calculo de hash: " + filepath.string();
+            return false;
+        }
+
+        paping::common::SecureBuffer block(HASH_READ_BLOCK_SIZE);
+        std::uint64_t remaining = length;
+        bool ok = true;
+        while (remaining > 0) {
+            std::size_t to_read = static_cast<std::size_t>(
+                std::min<std::uint64_t>(remaining, static_cast<std::uint64_t>(HASH_READ_BLOCK_SIZE)));
+            std::size_t got = std::fread(block.data(), 1, to_read, fp);
+            if (got == 0) {
+                ok = false;
+                break;
+            }
+            update(block.data(), got);
+            remaining -= got;
+        }
+        std::fclose(fp);
+        block.clean();
+
+        if (!ok || !active_) {
+            out_error = "Erro de leitura ao calcular hash do arquivo: " + filepath.string();
+            return false;
+        }
+        return true;
+    }
+
+    bool FileHasher::finalize_raw(std::uint8_t (&out_md5)[MD5_DIGEST_BYTES],
+                                  std::uint8_t (&out_sha256)[SHA256_DIGEST_BYTES]) noexcept {
+        if (!active_) {
+            return false;
+        }
+        active_ = false;
+        unsigned int md5_len = 0;
+        unsigned int sha_len = 0;
+        if (EVP_DigestFinal_ex(impl_->md5_ctx, out_md5, &md5_len) != 1 ||
+            EVP_DigestFinal_ex(impl_->sha256_ctx, out_sha256, &sha_len) != 1) {
+            return false;
+        }
+        return md5_len == MD5_DIGEST_BYTES && sha_len == SHA256_DIGEST_BYTES;
+    }
+
+    FileHashes FileHasher::finalize() {
+        std::uint8_t md5_raw[MD5_DIGEST_BYTES] = {0};
+        std::uint8_t sha_raw[SHA256_DIGEST_BYTES] = {0};
+        FileHashes result;
+        if (finalize_raw(md5_raw, sha_raw)) {
+            result.md5 = bytes_to_hex(md5_raw, sizeof(md5_raw));
+            result.sha256 = bytes_to_hex(sha_raw, sizeof(sha_raw));
+        }
+        return result;
+    }
+
+    std::string bytes_to_hex(const std::uint8_t* data, std::size_t length) {
+        static const char kHex[] = "0123456789abcdef";
+        std::string out;
+        if (data == nullptr) {
+            return out;
+        }
+        out.reserve(length * 2);
+        for (std::size_t i = 0; i < length; ++i) {
+            out.push_back(kHex[(data[i] >> 4) & 0x0F]);
+            out.push_back(kHex[data[i] & 0x0F]);
+        }
+        return out;
+    }
+
+    bool compute_file_hashes(const std::filesystem::path& filepath, FileHashes& out_hashes, std::string& out_error) {
+        out_hashes = FileHashes{};
+        std::error_code ec;
+        if (!std::filesystem::exists(filepath, ec) || !std::filesystem::is_regular_file(filepath, ec)) {
+            out_error = "Arquivo invalido ou inexistente: " + filepath.string();
+            return false;
+        }
+        auto size = std::filesystem::file_size(filepath, ec);
+        if (ec) {
+            out_error = "Nao foi possivel obter o tamanho do arquivo: " + filepath.string();
+            return false;
+        }
+
+        FileHasher hasher;
+        if (!hasher.reset()) {
+            out_error = "Falha ao inicializar MD5/SHA256 no OpenSSL.";
+            return false;
+        }
+        if (!hasher.update_from_file(filepath, static_cast<std::uint64_t>(size), out_error)) {
+            return false;
+        }
+        out_hashes = hasher.finalize();
+        if (out_hashes.md5.empty() || out_hashes.sha256.empty()) {
+            out_error = "Falha ao finalizar os hashes do arquivo: " + filepath.string();
+            return false;
+        }
+        return true;
+    }
+
+    std::string compute_file_md5(const std::filesystem::path& filepath, std::string& out_error) {
+        FileHashes hashes;
+        return compute_file_hashes(filepath, hashes, out_error) ? hashes.md5 : std::string{};
+    }
+
+    std::string compute_file_sha256(const std::filesystem::path& filepath, std::string& out_error) {
+        FileHashes hashes;
+        return compute_file_hashes(filepath, hashes, out_error) ? hashes.sha256 : std::string{};
     }
 
     // ============================================================================
@@ -342,6 +557,7 @@ namespace paping::net {
             std::shared_ptr<FileTransferStats> stats;
             std::uint64_t last_acked_byte{0};
             std::uint64_t in_flight_end_byte{0};
+            FileHasher hasher; // [US-22] MD5/SHA256 calculados a medida que o arquivo e carregado
             std::uint32_t current_attempt{0};
             bool finished_called{false};
 
@@ -467,16 +683,29 @@ namespace paping::net {
                 }
 
                 if (!chunk_bytes.empty()) {
+                    // [US-22] Alimenta MD5/SHA256 com os bytes originais do bloco carregado do disco
+                    hasher.update(chunk_bytes.data(), chunk_bytes.size());
                     current_attempt = 1;
                     build_and_send_chunk_frame(chunk_index, chunk_offset, crc32, chunk_bytes, current_attempt);
                     paping::common::secure_memzero(chunk_bytes.data(), chunk_bytes.size());
                 } else {
                     // Todos os chunks ja foram lidos, enviados e confirmados via ACK: envia FileEnd (0x04)
-                    std::uint8_t end_tag = static_cast<std::uint8_t>(FileFrameType::FileEnd);
+                    // [US-22] FileEnd estendido: [0x04][16B md5][32B sha256] para verificacao fim-a-fim
+                    std::uint8_t md5_raw[MD5_DIGEST_BYTES] = {0};
+                    std::uint8_t sha_raw[SHA256_DIGEST_BYTES] = {0};
+                    std::vector<std::uint8_t> end_frame{static_cast<std::uint8_t>(FileFrameType::FileEnd)};
+                    if (hasher.bytes_hashed() == reader.total_size() && hasher.finalize_raw(md5_raw, sha_raw)) {
+                        end_frame.insert(end_frame.end(), md5_raw, md5_raw + MD5_DIGEST_BYTES);
+                        end_frame.insert(end_frame.end(), sha_raw, sha_raw + SHA256_DIGEST_BYTES);
+                        if (stats) {
+                            stats->hashes.md5 = bytes_to_hex(md5_raw, MD5_DIGEST_BYTES);
+                            stats->hashes.sha256 = bytes_to_hex(sha_raw, SHA256_DIGEST_BYTES);
+                        }
+                    }
                     auto self = shared_from_this();
                     session->send_with_callback(
-                        &end_tag,
-                        sizeof(end_tag),
+                        end_frame.data(),
+                        end_frame.size(),
                         [self](const boost::system::error_code& ec) {
                             if (!ec) {
                                 self->complete(true, self->filename);
@@ -538,6 +767,16 @@ namespace paping::net {
         std::size_t effective_chunk_size = (chunk_size > 0) ? chunk_size : DEFAULT_FILE_CHUNK_SIZE;
         if (!ctx->reader.open(filepath, out_error, effective_chunk_size, resume_offset)) {
             return false;
+        }
+
+        // [US-22] Inicia o calculo de MD5/SHA256 no carregamento. Em caso de retomada (US-14),
+        // o trecho ja transferido [0, resume_offset) e incorporado aos hashes antes do envio.
+        if (ctx->hasher.reset() && resume_offset > 0) {
+            std::string hash_err;
+            if (!ctx->hasher.update_from_file(filepath, resume_offset, hash_err)) {
+                out_error = hash_err;
+                return false;
+            }
         }
 
         if (ctx->stats) {
@@ -691,6 +930,7 @@ namespace paping::net {
         }
         clean_receive_buffer();
         transfer_active_ = false;
+        hasher_valid_ = false;
     }
 
     std::uint64_t FileReceiver::handle_tcp_rst_interruption(const boost::system::error_code& ec) noexcept {
@@ -723,6 +963,7 @@ namespace paping::net {
         received_bytes_ = 0;
         current_chunk_retries_ = 0;
         transfer_active_ = false;
+        hasher_valid_ = false;
     }
 
     std::size_t FileReceiver::cleanup_temp_files() noexcept {
@@ -851,6 +1092,8 @@ namespace paping::net {
 
                 last_transfer_rejected_ = false;
                 current_chunk_retries_ = 0;
+                last_hashes_ = FileHashes{};
+                last_hash_verified_ = false;
 
                 // [US-14] Se for retomada (resume_offset > 0), preserva o arquivo parcial existente e posiciona no byte exato
                 if (resume_offset > 0) {
@@ -878,6 +1121,11 @@ namespace paping::net {
 
                     received_bytes_ = resume_offset;
                     transfer_active_ = true;
+
+                    // [US-22] Incorpora ao hash incremental o trecho ja recebido antes da queda de rede
+                    std::string hash_err;
+                    hasher_valid_ = hasher_.reset() &&
+                                    hasher_.update_from_file(current_temp_filepath_, resume_offset, hash_err);
                     return true;
                 }
 
@@ -894,11 +1142,13 @@ namespace paping::net {
 
                 current_file_ = std::fopen(current_temp_filepath_.string().c_str(), "wb");
                 if (current_file_ == nullptr) {
-                    abort_with_error(session, "[ERRO] Nao foi possivel criar o arquivo no destino: " + safe_name);
+                    abort_with_error(session, "[ERRO] Nao foi possivel criar o arquivo no destino: '" + safe_name + "'");
                     return true;
                 }
 
                 transfer_active_ = true;
+                // [US-22] Inicia o hash incremental (MD5/SHA256) do arquivo recebido
+                hasher_valid_ = hasher_.reset();
                 return true;
             }
 
@@ -988,6 +1238,17 @@ namespace paping::net {
 
                 received_bytes_ = std::max(received_bytes_, chunk_offset + written);
 
+                // [US-22] Alimenta o hash incremental com o bloco ja validado (CRC32) e gravado.
+                // Como o protocolo e stop-and-wait (ACK por chunk), os blocos chegam em ordem;
+                // caso contrario o hash e recalculado a partir do arquivo no FileEnd.
+                if (hasher_valid_) {
+                    if (chunk_offset == hasher_.bytes_hashed()) {
+                        hasher_.update(chunk_ram_buffer_.data(), chunk_len);
+                    } else {
+                        hasher_valid_ = false;
+                    }
+                }
+
                 // Envia FileChunkAck (0x06) confirmando a integridade do bloco
                 if (session && !session->is_closed()) {
                     std::uint8_t ack_frame[5];
@@ -1017,6 +1278,49 @@ namespace paping::net {
                     return true;
                 }
 
+                // [US-22] Rotina de Hash MD5/SHA256: conclui os digests do arquivo recebido e, se o
+                // remetente enviou os seus no FileEnd estendido, confere fim-a-fim ANTES de pedir o aceite.
+                constexpr std::size_t kExtendedEndSize = 1 + MD5_DIGEST_BYTES + SHA256_DIGEST_BYTES;
+                if (data.size() != 1 && data.size() != kExtendedEndSize) {
+                    abort_with_error(session, "[ERRO] Frame FileEnd malformado.");
+                    return true;
+                }
+                const bool sender_sent_hashes = (data.size() == kExtendedEndSize);
+
+                std::uint8_t local_md5[MD5_DIGEST_BYTES] = {0};
+                std::uint8_t local_sha[SHA256_DIGEST_BYTES] = {0};
+                bool local_ok = false;
+                if (hasher_valid_ && hasher_.bytes_hashed() == expected_size_) {
+                    local_ok = hasher_.finalize_raw(local_md5, local_sha);
+                } else {
+                    // Fallback: recalcula a partir do arquivo temporario completo em disco
+                    FileHasher full_hasher;
+                    std::string hash_err;
+                    local_ok = full_hasher.reset() &&
+                               full_hasher.update_from_file(current_temp_filepath_, expected_size_, hash_err) &&
+                               full_hasher.finalize_raw(local_md5, local_sha);
+                }
+                hasher_valid_ = false;
+
+                if (!local_ok) {
+                    abort_with_error(session, "[ERRO] Falha ao calcular os hashes MD5/SHA256 do arquivo '" + current_filename_ + "'.");
+                    return true;
+                }
+
+                if (sender_sent_hashes) {
+                    const std::uint8_t* remote_md5 = data.data() + 1;
+                    const std::uint8_t* remote_sha = data.data() + 1 + MD5_DIGEST_BYTES;
+                    if (std::memcmp(local_md5, remote_md5, MD5_DIGEST_BYTES) != 0 ||
+                        std::memcmp(local_sha, remote_sha, SHA256_DIGEST_BYTES) != 0) {
+                        abort_with_error(session, "[ERRO] Falha de integridade: hash MD5/SHA256 do arquivo '" +
+                                                  current_filename_ + "' nao confere com o do remetente. Arquivo descartado.");
+                        return true;
+                    }
+                }
+
+                FileHashes received_hashes{bytes_to_hex(local_md5, MD5_DIGEST_BYTES),
+                                           bytes_to_hex(local_sha, SHA256_DIGEST_BYTES)};
+
                 // [US-17] Solicita confirmacao ao destinatario ("[Y/N] Aceitar arquivo?") antes de salvar em Downloads
                 if (on_accept_) {
                     bool accepted = on_accept_(current_filename_, expected_size_);
@@ -1042,6 +1346,8 @@ namespace paping::net {
 
                 auto saved_path = current_filepath_;
                 auto total = received_bytes_;
+                last_hashes_ = std::move(received_hashes);
+                last_hash_verified_ = sender_sent_hashes;
                 transfer_active_ = false;
                 current_filepath_.clear();
                 current_temp_filepath_.clear();

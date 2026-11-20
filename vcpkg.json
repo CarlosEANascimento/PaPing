@@ -6,6 +6,7 @@
   "dependencies": [
     "boost-asio",
     "openssl",
-    "gtest"
+    "gtest",
+    "nlohmann-json"
   ]
 }

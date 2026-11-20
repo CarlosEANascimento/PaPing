@@ -18,6 +18,15 @@ find_package(Threads REQUIRED)
 find_package(Boost REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(GTest REQUIRED)
+find_package(nlohmann_json CONFIG QUIET)
+if (NOT nlohmann_json_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+        nlohmann_json
+        URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    )
+    FetchContent_MakeAvailable(nlohmann_json)
+endif()
 
 # compatibilidade
 if (NOT TARGET Boost::headers AND TARGET Boost::boost)
@@ -45,6 +54,7 @@ target_link_libraries(paping_net
         Boost::headers
         OpenSSL::SSL
         OpenSSL::Crypto
+        nlohmann_json::nlohmann_json
         Threads::Threads
         $<$<PLATFORM_ID:Windows>:ws2_32 crypt32 bcrypt>
 )

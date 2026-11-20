@@ -8,6 +8,8 @@
 #include <iostream>
 #include <mutex>
 #include <sstream>
+#include <boost/asio/signal_set.hpp>
+#include <paping/common/alias_resolver.hpp>
 #include <paping/net/file_transfer.hpp>
 #include <paping/net/tls_client.hpp>
 #include <paping/net/tls_context_factory.hpp>
@@ -161,6 +163,40 @@ static std::uint16_t read_port(const std::string &prompt,
     return default_port;
 }
 
+// === [US-23] Auditoria do nivel de encriptacao TLS 1.3 obrigatorio ===
+// Le diretamente do OpenSSL a configuracao do contexto e recusa iniciar se TLS 1.3 nao for o unico protocolo.
+static bool audit_tls_or_abort(boost::asio::ssl::context &ssl_ctx, const std::string &role)
+{
+    auto report = paping::net::TlsContextFactory::audit_context(ssl_ctx);
+    std::cout << "[Auditoria TLS " << role << "] " << report.summary() << std::endl;
+    if (!report.tls13_only)
+    {
+        std::cerr << "[ERRO] Auditoria TLS reprovada: a aplicacao exige TLS 1.3 obrigatorio. Encerrando."
+                  << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// Descreve o canal criptografado negociado com um peer (ex: "TLSv1.3, TLS_AES_256_GCM_SHA384")
+static std::string describe_tls_channel(const paping::net::PeerInfo &peer)
+{
+    return (peer.tls_version.empty() ? std::string("TLS ?") : peer.tls_version) + ", " +
+           (peer.cipher_suite.empty() ? std::string("cipher ?") : peer.cipher_suite);
+}
+
+// === [US-22] Exibicao dos hashes MD5/SHA256 calculados no carregamento/recebimento ===
+static void display_file_hashes(const paping::net::FileHashes &hashes, bool verified_with_sender)
+{
+    if (hashes.empty())
+    {
+        return;
+    }
+    display_message("[Integridade] MD5:    " + hashes.md5);
+    display_message("[Integridade] SHA256: " + hashes.sha256 +
+                    (verified_with_sender ? "  (conferido com o remetente: OK)" : ""));
+}
+
 // === [US-17] Sincronizador de prompt interativo "[Y/N] Aceitar arquivo?" ===
 // Como a thread principal fica lendo std::cin via std::getline, a thread de rede (io_thread)
 // solicita a confirmacao por meio desta estrutura e aguarda a resposta ("Y" ou "N") do usuario.
@@ -259,7 +295,8 @@ static bool parse_send_command(const std::string &line, std::string &out_path, s
 static int run_server(const std::string &admin_nick, std::uint16_t port,
                       std::size_t max_users,
                       const std::filesystem::path &certs_dir,
-                      const std::string &quick_msg)
+                      const std::string &quick_msg,
+                      bool is_headless = false)
 {
     boost::asio::io_context io_ctx;
 
@@ -269,6 +306,10 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
 
     auto ssl_ctx =
         paping::net::TlsContextFactory::create_server_context(server_cfg);
+    if (!audit_tls_or_abort(ssl_ctx, "Servidor"))
+    {
+        return 1;
+    }
     paping::net::TlsServer server(io_ctx, ssl_ctx, port);
 
     std::mutex peers_mtx;
@@ -279,7 +320,7 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
     // --- Callback: novo peer conectado (apos handshake mTLS) ---
     server.set_on_peer_connected(
         [&peers_mtx, &peers, &running, &file_prompt,
-         max_users](std::shared_ptr<paping::net::TlsSession> session,
+         max_users, is_headless](std::shared_ptr<paping::net::TlsSession> session,
                     const paping::net::PeerInfo &peer)
         {
             bool room_full = false;
@@ -294,24 +335,53 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                     // [US-17] Receptor restrito exclusivamente a pasta Downloads
                     auto receiver = std::make_shared<paping::net::FileReceiver>(
                         paping::net::get_downloads_directory(), true);
-                    receiver->set_on_file_accept(
-                        [&file_prompt, &running](const std::string &filename, std::uint64_t total_bytes) -> bool
-                        {
-                            return file_prompt.request_confirmation(filename, total_bytes, running);
-                        });
+                    std::weak_ptr<paping::net::FileReceiver> weak_receiver = receiver;
+
+                    if (is_headless)
+                    {
+                        // [US-10 Headless/NAS] Sem interacao humana: auto-aceite e salvamento direto
+                        receiver->set_on_file_accept(
+                            [](const std::string &filename, std::uint64_t total_bytes) -> bool
+                            {
+                                display_message("[NAS Daemon] Aceitando automaticamente arquivo: '" +
+                                                paping::net::mask_filename(filename) + "' (" +
+                                                std::to_string(total_bytes) + " bytes).");
+                                return true;
+                            });
+                    }
+                    else
+                    {
+                        receiver->set_on_file_accept(
+                            [&file_prompt, &running](const std::string &filename, std::uint64_t total_bytes) -> bool
+                            {
+                                // [US-18] O terminal do servidor nunca exibe o nome original do arquivo
+                                return file_prompt.request_confirmation(
+                                    paping::net::mask_filename(filename), total_bytes, running);
+                            });
+                    }
                     receiver->set_on_file_completed(
-                        [session](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
+                        [session, weak_receiver](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
                         {
-                            std::string msg = "[Sistema] Arquivo recebido e salvo em '" +
-                                              saved_path.string() + "' (" +
-                                              std::to_string(total_bytes) + " bytes).";
-                            display_message(msg);
-                            session->send(msg);
+                            const std::string size_info = " (" + std::to_string(total_bytes) + " bytes).";
+                            // [US-18] Exibicao local com nome mascarado
+                            std::filesystem::path masked_path =
+                                saved_path.parent_path() / paping::net::mask_filename(saved_path.filename().string());
+                            display_message("[Sistema] Arquivo recebido e salvo em '" + masked_path.string() + "'" + size_info);
+
+                            // [US-22] Hashes MD5/SHA256 conferidos fim-a-fim com o remetente
+                            if (auto r = weak_receiver.lock())
+                            {
+                                display_file_hashes(r->last_file_hashes(), r->last_hash_verified());
+                            }
+
+                            // O remetente (que ja conhece o nome) recebe a confirmacao com o nome original
+                            session->send("[Sistema] Arquivo recebido e salvo em '" + saved_path.string() + "'" + size_info);
                         });
                     receiver->set_on_file_error(
                         [](const std::string &err_msg)
                         {
-                            display_message(err_msg);
+                            // [US-18] Mensagens de erro/recusa tambem tem o nome do arquivo mascarado
+                            display_message(paping::net::mask_filenames_in_message(err_msg));
                         });
                     peers.push_back({session, "", false, peer.ip, std::move(receiver)});
                 }
@@ -323,7 +393,8 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
             }
             display_message("[Sistema] Nova conexao de " + peer.ip + ":" +
                             std::to_string(peer.port) + " (CN: " +
-                            peer.common_name + "). Aguardando nickname...");
+                            peer.common_name + ", " + describe_tls_channel(peer) +
+                            "). Aguardando nickname...");
         });
 
     // --- Callback: dados recebidos de um peer ---
@@ -492,129 +563,176 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
 
     server.start();
 
-    std::cout << std::endl;
-    std::cout << "[*] Servidor ativo na porta " << server.local_port()
-              << " (max " << max_users << " usuarios)" << std::endl;
-    std::cout << "[*] Seu nickname: " << admin_nick << std::endl;
-    std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, ou /sair para encerrar."
-              << std::endl;
-    std::cout << "> " << std::flush;
-
     // Thread para processamento de rede (io_context)
     std::thread io_thread([&io_ctx]()
                           { io_ctx.run(); });
 
-    // Loop de input do adm (thread principal)
-    std::string line;
-    auto last_quick_msg_time =
-        std::chrono::steady_clock::now() - std::chrono::seconds(10);
-
-    while (running.load() && std::getline(std::cin, line))
+    if (is_headless)
     {
-        // Apaga a linha que acabou de ser digitada para evitar duplicidade na tela
-        std::cout << "\033[1A\r\033[K" << std::flush;
+        std::cout << std::endl;
+        std::cout << "==========================================================" << std::endl;
+        std::cout << "[*] [US-10] Servidor NAS em execucao HEADLESS na porta " << server.local_port()
+                  << " (max " << max_users << " usuarios)" << std::endl;
+        std::cout << "[*] Nickname: " << admin_nick << std::endl;
+        std::cout << "[*] Menus interativos e solicitacoes de teclado: DESATIVADOS" << std::endl;
+        std::cout << "[*] Conexoes persistentes com TCP Keep-Alive ativo." << std::endl;
+        std::cout << "[*] Arquivos recebidos serao salvos em: " << paping::net::get_downloads_directory().string() << std::endl;
+        std::cout << "[*] Servidor ativo em background. Pressione Ctrl+C para encerrar." << std::endl;
+        std::cout << "==========================================================" << std::endl;
 
-        // [US-17] Se houver um prompt "[Y/N] Aceitar arquivo?" pendente, consome a resposta aqui
-        if (file_prompt.try_consume_line(line))
-        {
-            continue;
-        }
-
-        if (line.empty())
-        {
-            if (quick_msg.empty())
+        boost::asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
+        signals.async_wait(
+            [&](const boost::system::error_code &ec, int sig)
             {
-                std::cout << "> " << std::flush;
+                if (!ec)
+                {
+                    std::cout << "\n[*] Sinal de interrupcao (" << sig << ") recebido. Parando servidor NAS..." << std::endl;
+                    running.store(false);
+                    file_prompt.cancel();
+                    server.stop();
+                    io_ctx.stop();
+                }
+            });
+
+        if (io_thread.joinable())
+        {
+            io_thread.join();
+        }
+    }
+    else
+    {
+        std::cout << std::endl;
+        std::cout << "[*] Servidor ativo na porta " << server.local_port()
+                  << " (max " << max_users << " usuarios)" << std::endl;
+        std::cout << "[*] Seu nickname: " << admin_nick << std::endl;
+        std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, ou /sair para encerrar."
+                  << std::endl;
+        std::cout << "> " << std::flush;
+
+        // Loop de input do adm (thread principal)
+        std::string line;
+        auto last_quick_msg_time =
+            std::chrono::steady_clock::now() - std::chrono::seconds(10);
+
+        while (running.load() && std::getline(std::cin, line))
+        {
+            // Apaga a linha que acabou de ser digitada para evitar duplicidade na tela
+            std::cout << "\033[1A\r\033[K" << std::flush;
+
+            // [US-17] Se houver um prompt "[Y/N] Aceitar arquivo?" pendente, consome a resposta aqui
+            if (file_prompt.try_consume_line(line))
+            {
                 continue;
             }
 
-            auto now = std::chrono::steady_clock::now();
-            if (now - last_quick_msg_time < std::chrono::milliseconds(500))
+            if (line.empty())
             {
-                std::cout << "> " << std::flush;
-                continue; // Bloqueia o spam de segurar Enter
+                if (quick_msg.empty())
+                {
+                    std::cout << "> " << std::flush;
+                    continue;
+                }
+
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_quick_msg_time < std::chrono::milliseconds(500))
+                {
+                    std::cout << "> " << std::flush;
+                    continue; // Bloqueia o spam de segurar Enter
+                }
+                last_quick_msg_time = now;
+
+                line = quick_msg;
             }
-            last_quick_msg_time = now;
-
-            line = quick_msg;
-        }
-        if (line == "/sair")
-        {
-            running.store(false);
-            file_prompt.cancel();
-            break;
-        }
-        if (line == "/send" || line.rfind("/send ", 0) == 0)
-        {
-            std::string raw_path;
-            std::uint64_t resume_offset = 0;
-
-            if (!parse_send_command(line, raw_path, resume_offset))
+            if (line == "/sair")
             {
-                display_message("[AVISO] Uso: /send <caminho_do_arquivo> [--resume <offset_bytes>]");
+                running.store(false);
+                file_prompt.cancel();
+                break;
+            }
+            if (line == "/send" || line.rfind("/send ", 0) == 0)
+            {
+                std::string raw_path;
+                std::uint64_t resume_offset = 0;
+
+                if (!parse_send_command(line, raw_path, resume_offset))
+                {
+                    display_message("[AVISO] Uso: /send <caminho_do_arquivo> [--resume <offset_bytes>]");
+                    continue;
+                }
+
+                std::vector<std::shared_ptr<paping::net::TlsSession>> target_sessions;
+                {
+                    std::lock_guard<std::mutex> lk(peers_mtx);
+                    for (auto &p : peers)
+                    {
+                        if (p.nickname_received)
+                        {
+                            target_sessions.push_back(p.session);
+                        }
+                    }
+                }
+
+                if (target_sessions.empty())
+                {
+                    display_message("[AVISO] Nenhum usuario conectado para receber o arquivo.");
+                    continue;
+                }
+
+                // [US-18] No terminal do servidor o arquivo e referenciado apenas pelo nome mascarado
+                const std::string masked_name =
+                    paping::net::mask_filename(std::filesystem::path(raw_path).filename().string());
+                display_message("[Sistema] Carregando '" + masked_name + "' e calculando MD5/SHA256 para " +
+                                std::to_string(target_sessions.size()) + " destinatario(s)...");
+
+                for (auto &s : target_sessions)
+                {
+                    std::string err;
+                    // [US-22] Estatisticas recebem os hashes calculados durante o carregamento em blocos
+                    auto stats = std::make_shared<paping::net::FileTransferStats>();
+                    if (!paping::net::async_send_file(
+                            s, raw_path, err,
+                            [masked_name, stats](bool ok, const std::string &detail)
+                            {
+                                if (ok)
+                                {
+                                    display_message("[Sistema] Arquivo '" + masked_name + "' enviado com sucesso.");
+                                    display_file_hashes(stats->hashes, false);
+                                }
+                                else
+                                {
+                                    display_message("[ERRO] " + paping::net::mask_filenames_in_message(detail));
+                                }
+                            },
+                            paping::net::DEFAULT_FILE_CHUNK_SIZE,
+                            resume_offset,
+                            {},
+                            stats))
+                    {
+                        // A mensagem original do erro contem o caminho completo; exibe apenas o nome mascarado
+                        display_message("[ERRO] Nao foi possivel carregar o arquivo '" + masked_name + "'.");
+                        break;
+                    }
+                }
                 continue;
             }
 
-            std::vector<std::shared_ptr<paping::net::TlsSession>> target_sessions;
+            // Formata e faz broadcast da mensagem do adm
+            std::string admin_formatted = "[" + admin_nick + "@Local] " + line;
+            std::string public_formatted = "[" + admin_nick + "] " + line;
+            std::string formatted = "[" + admin_nick + "] " + process_escapes(line);
             {
                 std::lock_guard<std::mutex> lk(peers_mtx);
                 for (auto &p : peers)
                 {
                     if (p.nickname_received)
                     {
-                        target_sessions.push_back(p.session);
+                        p.session->send(public_formatted);
                     }
                 }
             }
-
-            if (target_sessions.empty())
-            {
-                display_message("[AVISO] Nenhum usuario conectado para receber o arquivo.");
-                continue;
-            }
-
-            for (auto &s : target_sessions)
-            {
-                std::string err;
-                if (!paping::net::async_send_file(
-                        s, raw_path, err,
-                        [](bool ok, const std::string &detail)
-                        {
-                            if (ok)
-                            {
-                                display_message("[Sistema] Arquivo '" + detail + "' enviado com sucesso.");
-                            }
-                            else
-                            {
-                                display_message("[ERRO] " + detail);
-                            }
-                        },
-                        paping::net::DEFAULT_FILE_CHUNK_SIZE,
-                        resume_offset))
-                {
-                    display_message("[ERRO] " + err);
-                    break;
-                }
-            }
-            continue;
+            // Exibe localmente para o admin ver o timestamp e a msg automatica
+            display_message("\x01" + admin_formatted);
         }
-
-        // Formata e faz broadcast da mensagem do adm
-        std::string admin_formatted = "[" + admin_nick + "@Local] " + line;
-        std::string public_formatted = "[" + admin_nick + "] " + line;
-        std::string formatted = "[" + admin_nick + "] " + process_escapes(line);
-        {
-            std::lock_guard<std::mutex> lk(peers_mtx);
-            for (auto &p : peers)
-            {
-                if (p.nickname_received)
-                {
-                    p.session->send(public_formatted);
-                }
-            }
-        }
-        // Exibe localmente para o admin ver o timestamp e a msg automatica
-        display_message("\x01" + admin_formatted);
     }
 
     std::cout << "\n[*] Encerrando servidor..." << std::endl;
@@ -660,6 +778,10 @@ static int run_client(const std::string &nickname, const std::string &host,
 
     auto ssl_ctx =
         paping::net::TlsContextFactory::create_client_context(client_cfg);
+    if (!audit_tls_or_abort(ssl_ctx, "Cliente"))
+    {
+        return 1;
+    }
     paping::net::TlsClient client(io_ctx, ssl_ctx);
     std::atomic<bool> connected{false};
     std::atomic<bool> running{true};
@@ -673,11 +795,13 @@ static int run_client(const std::string &nickname, const std::string &host,
             return file_prompt.request_confirmation(filename, total_bytes, running);
         });
     file_receiver.set_on_file_completed(
-        [](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
+        [&file_receiver](const std::filesystem::path &saved_path, std::uint64_t total_bytes)
         {
             display_message("[Sistema] Arquivo recebido e salvo em '" +
                             saved_path.string() + "' (" +
                             std::to_string(total_bytes) + " bytes).");
+            // [US-22] Hashes MD5/SHA256 do arquivo recebido (conferidos com os do remetente)
+            display_file_hashes(file_receiver.last_file_hashes(), file_receiver.last_hash_verified());
         });
     file_receiver.set_on_file_error(
         [&running](const std::string &err_msg)
@@ -705,7 +829,7 @@ static int run_client(const std::string &nickname, const std::string &host,
 
             clear_current_line();
             std::cout << "[*] Conectado ao servidor (CN: "
-                      << peer.common_name << ")" << std::endl;
+                      << peer.common_name << ", " << describe_tls_channel(peer) << ")" << std::endl;
             std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, ou /sair para encerrar."
                       << std::endl;
             std::cout << "> " << std::flush;
@@ -838,13 +962,16 @@ static int run_client(const std::string &nickname, const std::string &host,
             if (connected.load() && client.session())
             {
                 std::string err;
+                // [US-22] Hashes MD5/SHA256 calculados durante o carregamento do arquivo
+                auto stats = std::make_shared<paping::net::FileTransferStats>();
                 if (!paping::net::async_send_file(
                         client.session(), raw_path, err,
-                        [](bool ok, const std::string &detail)
+                        [stats](bool ok, const std::string &detail)
                         {
                             if (ok)
                             {
                                 display_message("[Sistema] Arquivo '" + detail + "' enviado pelo tunel mTLS.");
+                                display_file_hashes(stats->hashes, false);
                             }
                             else
                             {
@@ -852,7 +979,9 @@ static int run_client(const std::string &nickname, const std::string &host,
                             }
                         },
                         paping::net::DEFAULT_FILE_CHUNK_SIZE,
-                        resume_offset))
+                        resume_offset,
+                        {},
+                        stats))
                 {
                     display_message("[ERRO] " + err);
                 }
@@ -976,7 +1105,12 @@ static int run_broadcaster(const std::filesystem::path& certs_dir)
     {
         token.erase(0, token.find_first_not_of(" \t\r\n"));
         token.erase(token.find_last_not_of(" \t\r\n") + 1);
-        if (!token.empty()) ips.push_back(token);
+        if (!token.empty())
+        {
+            // [US-03] Resolucao de Alias para cada endereco informado
+            std::string resolved = paping::common::resolve_alias_or_ip(token);
+            ips.push_back(resolved);
+        }
     }
 
     std::cout << "\n[*] Iniciando disparo LAN para " << ips.size() << " IPs..." << std::endl;
@@ -1238,27 +1372,43 @@ int main(int argc, char *argv[])
             if (mode == "--help" || mode == "-h")
             {
                 std::cout << "Uso:" << std::endl;
-                std::cout << "  paping --server [porta]"
-                          << "                    Inicia o servidor mTLS interativo" << std::endl;
+                std::cout << "  paping --server [porta] [max_users]"
+                          << "          Inicia o servidor mTLS interativo" << std::endl;
+                std::cout << "  paping --headless [porta] [max_users]"
+                          << "        Inicia o servidor NAS sem interface/std::cin (US-10)" << std::endl;
                 std::cout << "  paping --daemon [--port N] [--lightweight]"
-                          << " Inicia o servidor headless (systemd/ARM)" << std::endl;
+                          << "   Inicia o servidor headless leve (systemd/ARM, US-13)" << std::endl;
                 std::cout << "  paping --ping <host> [porta] [--lightweight]"
-                          << " Envia trigger PING mTLS e valida PONG" << std::endl;
-                std::cout << "  paping --client <host> [porta]"
-                          << "             Conecta ao servidor" << std::endl;
+                          << " Envia trigger PING mTLS e valida PONG (US-13)" << std::endl;
+                std::cout << "  paping --client <host|alias> [porta]"
+                          << "         Conecta ao servidor (suporta aliases.json, US-03)" << std::endl;
                 std::cout << "  paping --broadcast"
-                          << "                         Dispara mensagens em lote" << std::endl;
+                          << "                           Dispara mensagens em lote (suporta aliases, US-03)" << std::endl;
+                std::cout << "  paping --audit-tls"
+                          << "                           Audita o nivel de encriptacao (TLS 1.3 obrigatorio)" << std::endl;
                 std::cout << "  paping"
                           << "                                     Menu interativo"
                           << std::endl;
                 return 0;
             }
 
+            // [US-13] Daemon leve para servico systemd / Raspberry Pi ARM (PING -> PONG + SSL leve)
             if (mode == "--daemon")
             {
-                return run_daemon(flag_port, certs_dir, lightweight_flag || paping::net::TlsContextFactory::is_arm_hardware());
+                std::uint16_t port = flag_port;
+                if (argc >= 3 && argv[2][0] != '-')
+                {
+                    try
+                    {
+                        int pv = std::stoi(argv[2]);
+                        if (pv > 0 && pv <= 65535) port = static_cast<std::uint16_t>(pv);
+                    }
+                    catch (...) {}
+                }
+                return run_daemon(port, certs_dir, lightweight_flag || paping::net::TlsContextFactory::is_arm_hardware());
             }
 
+            // [US-13 / US-15] Envia trigger PING mTLS ao daemon e exibe PONG, cipher e buffers
             if (mode == "--ping")
             {
                 if (argc < 3)
@@ -1280,22 +1430,83 @@ int main(int argc, char *argv[])
                 return run_ping(host, port, certs_dir, lightweight_flag);
             }
 
+            // [US-23] Auditoria do nivel de encriptacao sem abrir nenhuma conexao de rede
+            if (mode == "--audit-tls")
+            {
+                paping::net::TlsConfig server_cfg{certs_dir / "ca.crt", certs_dir / "server.crt",
+                                                  certs_dir / "server.key", std::nullopt};
+                paping::net::TlsConfig client_cfg{certs_dir / "ca.crt", certs_dir / "client.crt",
+                                                  certs_dir / "client.key", std::nullopt};
+                auto server_ctx = paping::net::TlsContextFactory::create_server_context(server_cfg);
+                auto client_ctx = paping::net::TlsContextFactory::create_client_context(client_cfg);
+                bool server_ok = audit_tls_or_abort(server_ctx, "Servidor");
+                bool client_ok = audit_tls_or_abort(client_ctx, "Cliente");
+                return (server_ok && client_ok) ? 0 : 1;
+            }
+
             if (mode == "--broadcast")
             {
                 return run_broadcaster(certs_dir);
             }
 
-            if (mode == "--server")
+            // [US-10] Execucao Headless dedicada para NAS (sem std::cin e com auto-aceite)
+            if (mode == "--headless")
             {
                 std::uint16_t port = 8443;
                 if (argc >= 3)
                 {
-                    int pv = std::stoi(argv[2]);
-                    if (pv > 0 && pv <= 65535)
+                    try
                     {
-                        port = static_cast<std::uint16_t>(pv);
+                        int pv = std::stoi(argv[2]);
+                        if (pv > 0 && pv <= 65535) port = static_cast<std::uint16_t>(pv);
+                    }
+                    catch (...) {}
+                }
+                std::size_t max_users = 20;
+                if (argc >= 4)
+                {
+                    try
+                    {
+                        int mv = std::stoi(argv[3]);
+                        if (mv > 0) max_users = static_cast<std::size_t>(mv);
+                    }
+                    catch (...) {}
+                }
+                return run_server("NAS-Storage", port, max_users, certs_dir, "", true);
+            }
+
+            if (mode == "--server")
+            {
+                std::uint16_t port = 8443;
+                bool is_headless = false;
+                for (int i = 2; i < argc; ++i)
+                {
+                    std::string arg = argv[i];
+                    if (arg == "--headless" || arg == "--daemon")
+                    {
+                        is_headless = true;
+                    }
+                    else
+                    {
+                        try
+                        {
+                            int pv = std::stoi(arg);
+                            if (pv > 0 && pv <= 65535)
+                            {
+                                port = static_cast<std::uint16_t>(pv);
+                            }
+                        }
+                        catch (...)
+                        {
+                        }
                     }
                 }
+
+                if (is_headless)
+                {
+                    return run_server("NAS-Storage", port, 20, certs_dir, "", true);
+                }
+
                 std::string nick = read_input("Seu nickname: ");
                 if (nick.empty())
                     nick = "Admin";
@@ -1316,19 +1527,22 @@ int main(int argc, char *argv[])
                 {
                 }
 
-                return run_server(nick, port, max_users, certs_dir, quick_msg);
+                return run_server(nick, port, max_users, certs_dir, quick_msg, false);
             }
 
             if (mode == "--client")
             {
                 if (argc < 3)
                 {
-                    std::cerr << "[ERRO] Host obrigatorio."
-                              << " Ex: paping --client 127.0.0.1 8443"
+                    std::cerr << "[ERRO] Host ou Alias obrigatorio."
+                              << " Ex: paping --client Lap 8443 ou paping --client 192.168.1.10 8443"
                               << std::endl;
                     return 1;
                 }
-                std::string host = argv[2];
+                // [US-03] Resolucao de Alias para o IP correspondente via aliases.json
+                std::string raw_host = argv[2];
+                std::string host = paping::common::resolve_alias_or_ip(raw_host);
+
                 std::uint16_t port = 8443;
                 if (argc >= 4)
                 {
@@ -1354,8 +1568,9 @@ int main(int argc, char *argv[])
         // === Modo interativo — Menu principal ===
         std::cout << std::endl;
         std::cout << "  [1] Iniciar Servidor (Admin)" << std::endl;
-        std::cout << "  [2] Conectar a um Servidor" << std::endl;
+        std::cout << "  [2] Conectar a um Servidor (suporta Alias)" << std::endl;
         std::cout << "  [3] Disparar Avisos em Lote (Broadcast LAN)" << std::endl;
+        std::cout << "  [4] Iniciar Servidor Headless (NAS Daemon, US-10)" << std::endl;
         std::cout << "  [0] Sair" << std::endl;
         std::cout << std::endl;
 
@@ -1385,7 +1600,7 @@ int main(int argc, char *argv[])
             {
             }
 
-            return run_server(nick, port, max_users, certs_dir, quick_msg);
+            return run_server(nick, port, max_users, certs_dir, quick_msg, false);
         }
 
         if (choice == "2")
@@ -1396,9 +1611,12 @@ int main(int argc, char *argv[])
 
             std::string quick_msg = read_input("Mensagem rapida (Enter vazio): ");
 
-            std::string host = read_input("IP do servidor: ");
-            if (host.empty())
-                host = "127.0.0.1";
+            std::string raw_host = read_input("IP ou Alias do servidor: ");
+            if (raw_host.empty())
+                raw_host = "127.0.0.1";
+
+            // [US-03] Resolucao de Alias para IP via aliases.json
+            std::string host = paping::common::resolve_alias_or_ip(raw_host);
 
             std::uint16_t port = read_port("Porta", 8443);
 
@@ -1408,6 +1626,12 @@ int main(int argc, char *argv[])
         if (choice == "3")
         {
             return run_broadcaster(certs_dir);
+        }
+
+        if (choice == "4")
+        {
+            std::uint16_t port = read_port("Porta de escuta do NAS", 8443);
+            return run_server("NAS-Storage", port, 20, certs_dir, "", true);
         }
 
         if (choice == "0" || choice.empty())

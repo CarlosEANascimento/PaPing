@@ -26,6 +26,8 @@ namespace paping::net {
         std::string ip;
         std::uint16_t port{0};
         std::string common_name;
+        std::string tls_version;  // [US-23] Versao do protocolo negociada (ex: "TLSv1.3")
+        std::string cipher_suite; // [US-23] Cipher suite negociada (ex: "TLS_AES_256_GCM_SHA384")
     };
 
     class TlsSession : public std::enable_shared_from_this<TlsSession> {
@@ -111,6 +113,11 @@ namespace paping::net {
         void do_read_body(std::uint32_t body_length);
         void do_write();
         void extract_peer_info();
+        /**
+         * @brief [US-23] Auditoria pos-handshake: confirma que a sessao negociou exatamente TLS 1.3.
+         * Defesa em profundidade alem da configuracao do contexto (TlsContextFactory).
+         */
+        [[nodiscard]] bool is_negotiated_tls13() const;
         void handle_error(const boost::system::error_code& ec, const char* context);
 
         SocketType stream_;

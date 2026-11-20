@@ -79,6 +79,11 @@ namespace paping::net {
             throw std::runtime_error("[PKI] Falha ao configurar TLS 1.3 como versao minima no OpenSSL.");
         }
 
+        // [US-23] Fixa tambem a versao maxima em TLS 1.3 (nenhuma negociacao fora de 1.3 e possivel)
+        if (SSL_CTX_set_max_proto_version(native_ctx, TLS1_3_VERSION) != 1) {
+            throw std::runtime_error("[PKI] Falha ao configurar TLS 1.3 como versao maxima no OpenSSL.");
+        }
+
         // [US-13] Higiene de memoria e reducao de CPU: desativa compressao TLS e libera buffers ociosos
         SSL_CTX_set_options(native_ctx, SSL_OP_NO_COMPRESSION);
         SSL_CTX_set_mode(native_ctx, SSL_MODE_RELEASE_BUFFERS);
@@ -86,7 +91,7 @@ namespace paping::net {
         // [US-13] Perfil otimizado para hardwares leves (ARM / Raspberry Pi / modo --lightweight)
         bool use_lightweight = lightweight_mode || is_arm_hardware();
         if (use_lightweight) {
-            // Prioriza ChaCha20-Poly1305 (3-4x mais leve em CPUs ARM sem aceleracao AES-NI)
+            // Prioriza ChaCha20-Poly1305 (3-4x mais leve em CPUs ARM sem aceleracao AES-NI), mantendo somente AEAD TLS 1.3
             if (SSL_CTX_set_ciphersuites(native_ctx, LIGHTWEIGHT_TLS13_CIPHERS) != 1) {
                 throw std::runtime_error("[PKI] Falha ao configurar cipher suites leves (ChaCha20-Poly1305) no OpenSSL.");
             }
@@ -106,7 +111,72 @@ namespace paping::net {
                 SSL_CTX_set_session_cache_mode(native_ctx, SSL_SESS_CACHE_SERVER);
                 SSL_CTX_sess_set_cache_size(native_ctx, LIGHTWEIGHT_SESSION_CACHE_SIZE);
             }
+        } else {
+            // [US-23] Politica explicita de cipher suites TLS 1.3: somente AEAD (AES-GCM e ChaCha20-Poly1305)
+            if (SSL_CTX_set_ciphersuites(native_ctx, TLS13_ALLOWED_CIPHERSUITES) != 1) {
+                throw std::runtime_error("[PKI] Falha ao configurar as cipher suites TLS 1.3 permitidas.");
+            }
         }
+    }
+
+    TlsAuditReport TlsContextFactory::audit_context(boost::asio::ssl::context& ctx) {
+        TlsAuditReport report;
+        SSL_CTX* native = ctx.native_handle();
+        if (native == nullptr) {
+            return report;
+        }
+
+        report.min_proto_version = static_cast<int>(SSL_CTX_get_min_proto_version(native));
+        report.max_proto_version = static_cast<int>(SSL_CTX_get_max_proto_version(native));
+
+        const auto options = SSL_CTX_get_options(native);
+        report.legacy_protocols_disabled =
+            (options & SSL_OP_NO_SSLv3) != 0 &&
+            (options & SSL_OP_NO_TLSv1) != 0 &&
+            (options & SSL_OP_NO_TLSv1_1) != 0 &&
+            (options & SSL_OP_NO_TLSv1_2) != 0;
+
+        const int verify_mode = SSL_CTX_get_verify_mode(native);
+        report.peer_verification_enabled = (verify_mode & SSL_VERIFY_PEER) != 0;
+        report.fail_if_no_peer_cert = (verify_mode & SSL_VERIFY_FAIL_IF_NO_PEER_CERT) != 0;
+
+        // Cipher suites efetivamente habilitadas no contexto (filtra as pertencentes ao TLS 1.3)
+        const std::string allowed = std::string(":") + TLS13_ALLOWED_CIPHERSUITES + ":";
+        bool all_in_policy = true;
+        STACK_OF(SSL_CIPHER)* ciphers = SSL_CTX_get_ciphers(native);
+        for (int i = 0; ciphers != nullptr && i < sk_SSL_CIPHER_num(ciphers); ++i) {
+            const SSL_CIPHER* c = sk_SSL_CIPHER_value(ciphers, i);
+            const char* version = SSL_CIPHER_get_version(c);
+            if (version != nullptr && std::string(version) == "TLSv1.3") {
+                std::string name = SSL_CIPHER_get_name(c);
+                report.tls13_ciphersuites.push_back(name);
+                if (allowed.find(":" + name + ":") == std::string::npos) {
+                    all_in_policy = false;
+                }
+            }
+        }
+        report.only_aead_ciphersuites = all_in_policy && !report.tls13_ciphersuites.empty();
+
+        const bool max_ok = (report.max_proto_version == 0 || report.max_proto_version == TLS1_3_VERSION);
+        report.tls13_only = report.min_proto_version == TLS1_3_VERSION && max_ok &&
+                            report.legacy_protocols_disabled && report.only_aead_ciphersuites;
+        return report;
+    }
+
+    std::string TlsAuditReport::summary() const {
+        std::string out = tls13_only ? "APROVADO" : "REPROVADO";
+        out += " | Protocolo: ";
+        out += (min_proto_version == TLS1_3_VERSION) ? "TLSv1.3" : "INSEGURO";
+        out += " exclusivo | Legados (SSLv3/TLS1.0/1.1/1.2): ";
+        out += legacy_protocols_disabled ? "bloqueados" : "PERMITIDOS";
+        out += " | mTLS: ";
+        out += peer_verification_enabled ? "verificacao de certificado ativa" : "SEM verificacao";
+        out += " | Ciphers: ";
+        for (std::size_t i = 0; i < tls13_ciphersuites.size(); ++i) {
+            if (i > 0) out += ", ";
+            out += tls13_ciphersuites[i];
+        }
+        return out;
     }
 
     void TlsContextFactory::setup_verify_callback(
