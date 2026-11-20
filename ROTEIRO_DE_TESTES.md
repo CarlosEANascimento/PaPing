@@ -1,68 +1,70 @@
-# Roteiro de Testes e Demonstração — Transferência de Arquivos (PaPing)
+# Roteiro de Testes
 
-Este roteiro apresenta uma visão geral e prática para validação das funcionalidades de envio seguro de arquivos na rede local (**US-02, US-14, US-17 e US-18**), agrupando os critérios de aceite em **3 cenários rápidos**.
-
----
-
-## Visão Geral das Funcionalidades Entregues
-
-- **Envio Direto na Rede Local (US-02):** Transferência de arquivos (documentos, PDFs, planilhas, vídeos) entre máquinas da rede sem depender de internet, nuvem ou pen drive, mantendo o arquivo íntegro e verificando previamente se há espaço livre em disco.
-- **Arquivos Grandes sem Travar a Máquina (US-14):** O arquivo é enviado em pequenos blocos com verificação automática de integridade (se um bloco falhar, apenas ele é reenviado) e possibilidade de retomar o envio de onde parou em caso de queda de rede, mantendo o uso de memória RAM sempre baixo (< 100 MB).
-- **Confirmação de Recebimento e Pasta Segura (US-17):** Nenhum arquivo é salvo sem permissão. O destinatário recebe o aviso `[Y/N] Aceitar arquivo?`. Se aceitar, o arquivo vai exclusivamente para a pasta `Downloads`. Se recusar, tudo é apagado da memória e o remetente recebe o aviso `"Envio Recusado"`.
-- **Zero Arquivos Temporários Residuais (US-18):** Ao finalizar, recusar ou fechar o aplicativo, nenhum arquivo temporário (`.tmp`) é deixado na máquina.
+## Pré-requisito (compilação)
+```bash
+make
+```
+**O que se espera ver:** Compilação concluída sem erros (`Built target paping` e `Built target paping_tests`).
 
 ---
 
-## Roteiro Prático de Validação (3 Cenários)
-
-> **Preparação:** Abra o aplicativo em dois terminais (um atuando como **Servidor** e outro conectado como **Cliente**).
-
-### Cenário 1: Envio, Confirmação e Recebimento Completo
-**Cobre:** *US-02 (Caminho Feliz), US-14 (Baixo uso de RAM e integridade por blocos), US-17 (Caminho Feliz: confirmação `[Y/N]` e pasta `Downloads`) e US-18 (Sem arquivos `.tmp`).*
-
-1. **Ação (Remetente):** No chat, envie um arquivo válido (ex: PDF, DOCX ou vídeo):
-   ```text
-   /send caminho/do/arquivo.pdf
-   ```
-2. **Ação (Destinatário):** O sistema exibirá na tela o pedido de autorização:
-   ```text
-   [Sistema] Arquivo recebido: 'arquivo.pdf' (... bytes). [Y/N] Aceitar arquivo?
-   ```
-   Digite **`Y`** e pressione **Enter**.
-3. **O que validar:**
-   - O arquivo é salvo exclusivamente dentro da pasta **`Downloads/`** e abre normalmente, sem qualquer corrupção (**US-02 / US-17**).
-   - Durante o envio, o consumo de memória RAM do aplicativo permanece baixo (abaixo de 100 MB, mesmo para arquivos grandes) (**US-14**).
-   - Nenhum arquivo temporário (`.tmp`) permanece na pasta após a conclusão (**US-18**).
+## 1. US-16 - Adicionar tratamento de interrupção (TCP RST)
+```bash
+./build/paping_tests --gtest_filter=*Test_US16_TcpRst_HandledGracefullyAndLogsStoppedByte*
+```
+**O que se espera ver:**
+- `[mTLS TCP RST] Interrupcao abrupta detectada (read_header) ... - Motivo: Connection reset by peer (tratado sem crash fatal).`
+- `[US-16 TCP RST] Recebimento de 'dataset_pesado.bin' interrompido no byte 98304 (Connection reset by peer). Arquivo parcial preservado para retomada.`
+- `[US-16 OK] TCP RST tratado sem crash fatal | Byte de parada registrado: 98304 | Servidor continua ativo para reconexao.`
+- `[  PASSED  ] 1 test.`
 
 ---
 
-### Cenário 2: Recusa de Arquivo pelo Destinatário
-**Cobre:** *US-17 (Caminho Triste: recusa com limpeza de memória e exclusão parcial) e US-18 (Sem arquivos `.tmp`).*
+## 2. US-13 - Otimizar uso da biblioteca SSL para hardwares leves
+```bash
+./build/paping_tests --gtest_filter=*Test_US13_LightweightSslOptimization_And_PingTrigger*
+```
+**O que se espera ver:**
+- `[US-13 SSL OK] Cipher negociado: TLS_CHACHA20_POLY1305_SHA256 | ReleaseBuffers: ON | NoCompression: ON | SessionCacheLimit: 64 | Trigger PING -> PONG OK`
+- `[  PASSED  ] 1 test.`
 
-1. **Ação (Remetente):** Envie um arquivo pelo chat:
-   ```text
-   /send caminho/do/contrato.docx
-   ```
-2. **Ação (Destinatário):** Quando aparecer o aviso `[Y/N] Aceitar arquivo?`, digite **`N`** e pressione **Enter**.
-3. **O que validar:**
-   - O pacote de dados é imediatamente descartado da memória RAM e qualquer arquivo parcial/temporário (`.tmp`) é apagado (**US-17 / US-18**).
-   - O arquivo **não** aparece na pasta `Downloads`.
-   - O remetente recebe na tela a notificação de **`"Envio Recusado"`** (**US-17**).
-
----
-
-### Cenário 3: Falta de Espaço em Disco e Retomada após Queda de Rede
-**Cobre:** *US-02 (Caminho Triste: Disco Cheio) e US-14 (Retomada de transferência e reenvio de bloco falho).*
-
-1. **Validação de Disco Cheio (US-02):**
-   - Quando o destino não possui espaço suficiente para o arquivo, a aplicação bloqueia a gravação, remove dados parciais, exibe o alerta amigável **`"Disco Cheio"`** para os usuários e encerra a transferência com segurança.
-2. **Validação de Retomada e Integridade em Quedas (US-14):**
-   - Caso uma transferência grande seja interrompida (ex: no byte `5.000.000`), ao reconectar basta retomar o envio a partir do ponto onde parou:
-     ```text
-     /send caminho/do/video.mp4 --resume 5000000
-     ```
-   - O sistema envia apenas o restante do arquivo (a partir do byte `5.000.001`), garantindo que o arquivo final seja montado perfeitamente na pasta `Downloads/` sem precisar recomeçar do zero.
+*(Alternativa via CLI — Terminal 1 inicia o daemon leve e Terminal 2 dispara o trigger PING):*
+```bash
+# Terminal 1
+./build/paping --daemon --port 8443 --lightweight
+```
+```bash
+# Terminal 2
+./build/paping --ping 127.0.0.1 8443 --lightweight
+```
+**O que se espera ver:**
+- Terminal 1: `[Daemon] Perfil SSL leve (US-13): ATIVADO | Ciphers: TLS_CHACHA20_POLY1305_SHA256:... | ReleaseBuffers: ON | NoCompression: ON` e `[Daemon] Trigger 'PING' recebido ... -> respondendo 'PONG' (Cipher: TLS_CHACHA20_POLY1305_SHA256)`.
+- Terminal 2: `[PONG] Resposta recebida em ... ms | Cipher TLS 1.3: TLS_CHACHA20_POLY1305_SHA256 | SO_SNDBUF: 4194304 B | SO_RCVBUF: 4194304 B`.
 
 ---
 
-> **Dica rápida (Validação Automatizada):** Caso queira demonstrar todos os cenários acima de uma só vez de forma automática, basta executar `make test` no terminal.
+## 3. US-15 - Ajustar tamanho de socket.SO_SNDBUF e SO_RCVBUF
+```bash
+./build/paping_tests --gtest_filter=*Test_US15_SocketBuffers_And_HighThroughputWavTransfer*
+```
+**O que se espera ver:**
+- `[US-15 OK] Client SO_SNDBUF=4194304 B, SO_RCVBUF=4194304 B | Server SO_SNDBUF=4194304 B, SO_RCVBUF=4194304 B | WAV 16 MB integro (... MB/s)`
+- `[  PASSED  ] 1 test.`
+
+---
+
+## 4. US-13 - Configurar scripts de inicialização automática no boot (Linux)
+```bash
+./scripts/install_systemd_service.sh --dry-run
+```
+```bash
+./build/paping_tests --gtest_filter=*Test_US13_SystemdBootScriptsExistAndValid*
+```
+*(Para instalar e ativar no boot real de um Linux/Raspberry Pi com `systemd`:)*
+```bash
+sudo ./scripts/install_systemd_service.sh --install
+```
+**O que se espera ver:**
+- No `--dry-run`: exibição da unidade `paping.service` (com `ExecStart=... --daemon --port 8443 --lightweight`, `MemoryMax=100M`, `WantedBy=multi-user.target`) e `[OK] Validacao de script de boot concluida com sucesso.`
+- No teste automatizado: `[  PASSED  ] 1 test.`
+- No `--install`: `[OK] Servico paping.service configurado para iniciar automaticamente no boot!` seguido de `enabled`.

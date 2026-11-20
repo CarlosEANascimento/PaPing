@@ -1097,4 +1097,331 @@ TEST_F(MtlsTransportTest, Test_US18_NoTemporaryFilesLeftInCache) {
     fs::remove_all(temp_root);
 }
 
+// -----------------------------------------------------------------------------
+// [US-16 Task 1] Tratamento de interrupcao abrupta (TCP RST) sem crash fatal
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US16_TcpRst_HandledGracefullyAndLogsStoppedByte) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us16_tcp_rst";
+    fs::path src_dir = temp_root / "src";
+    fs::path dst_dir = temp_root / "dst";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(dst_dir);
+
+    // Dataset de 256 KB enviado em chunks de 32 KB (8 chunks)
+    fs::path src_file = src_dir / "dataset_pesado.bin";
+    const std::size_t chunk_sz = 32 * 1024;
+    const std::size_t total_sz = 8 * chunk_sz;
+    std::vector<std::uint8_t> original_bytes(total_sz);
+    for (std::size_t i = 0; i < total_sz; ++i) {
+        original_bytes[i] = static_cast<std::uint8_t>((i * 53 + 11) & 0xFF);
+    }
+    {
+        std::ofstream ofs(src_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(original_bytes.data()), static_cast<std::streamsize>(original_bytes.size()));
+    }
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    paping::net::FileReceiver receiver(dst_dir);
+
+    std::promise<std::uint64_t> rst_stopped_promise;
+    auto rst_stopped_future = rst_stopped_promise.get_future();
+    std::atomic<bool> rst_recorded{false};
+
+    std::promise<fs::path> resumed_completed_promise;
+    auto resumed_completed_future = resumed_completed_promise.get_future();
+
+    receiver.set_on_file_completed([&resumed_completed_promise](const fs::path& saved_path, std::uint64_t /*total*/) {
+        resumed_completed_promise.set_value(saved_path);
+    });
+
+    server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        receiver.handle_frame(session, data);
+    });
+
+    // Ao receber TCP RST do cliente, o servidor trata a interrupcao sem crash e registra o byte onde parou
+    server.set_on_peer_interrupted([&receiver, &rst_stopped_promise, &rst_recorded](
+                                       std::shared_ptr<paping::net::TlsSession> /*session*/,
+                                       const boost::system::error_code& ec,
+                                       const std::string& /*ctx*/) {
+        std::uint64_t stopped = receiver.handle_tcp_rst_interruption(ec);
+        if (!rst_recorded.exchange(true)) {
+            rst_stopped_promise.set_value(stopped);
+        }
+    });
+
+    paping::net::TlsClient client1(io_ctx, client_ssl);
+    std::atomic<bool> rst_injected{false};
+
+    client1.set_on_connected([&client1, &src_file, &rst_injected, chunk_sz](const paping::net::PeerInfo& /*info*/) {
+        std::string err;
+        // Injeta um TCP RST genuino (SO_LINGER l_onoff=1, l_linger=0) no 4o chunk para simular cabo removido!
+        auto rst_mutator = [&client1, &rst_injected](std::uint32_t chunk_index, std::uint32_t /*attempt*/, std::vector<std::uint8_t>& /*frame*/) {
+            if (chunk_index == 3 && !rst_injected.exchange(true)) {
+                if (auto sess = client1.session()) {
+                    boost::system::error_code ec;
+                    sess->lowest_layer().set_option(boost::asio::socket_base::linger(true, 0), ec);
+                    sess->lowest_layer().close(ec);
+                }
+            }
+        };
+        (void)paping::net::async_send_file(client1.session(), src_file, err, {}, chunk_sz, 0, rst_mutator);
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client1.async_connect("127.0.0.1", port);
+
+    // 1. Verifica que o servidor tratou o TCP RST sem crash e informou exatamente em qual byte parou (3 chunks = 96 KB)
+    ASSERT_EQ(rst_stopped_future.wait_for(5s), std::future_status::ready);
+    std::uint64_t stopped_byte = rst_stopped_future.get();
+    EXPECT_EQ(stopped_byte, 3 * chunk_sz);
+    EXPECT_TRUE(server.is_listening());
+
+    std::cout << "[US-16 OK] TCP RST tratado sem crash fatal | Byte de parada registrado: "
+              << stopped_byte << " | Servidor continua ativo para reconexao." << std::endl;
+
+    // 2. Reconecta com novo cliente e retoma do byte exato onde parou ate concluir sem corromper o dataset
+    paping::net::TlsClient client2(io_ctx, client_ssl);
+    client2.set_on_connected([&client2, &src_file, chunk_sz, stopped_byte](const paping::net::PeerInfo& /*info*/) {
+        std::string err;
+        bool ok = paping::net::async_send_file(client2.session(), src_file, err, {}, chunk_sz, stopped_byte);
+        EXPECT_TRUE(ok) << err;
+    });
+    client2.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(resumed_completed_future.wait_for(5s), std::future_status::ready);
+    fs::path final_path = resumed_completed_future.get();
+
+    std::vector<std::uint8_t> final_bytes;
+    std::string read_err;
+    ASSERT_TRUE(paping::net::read_binary_file(final_path, final_bytes, read_err)) << read_err;
+    EXPECT_EQ(final_bytes, original_bytes);
+
+    client1.disconnect();
+    client2.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-13 Task 2] Otimizacao da biblioteca SSL para hardwares leves (ARM/IoT)
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US13_LightweightSslOptimization_And_PingTrigger) {
+    boost::asio::io_context io_ctx;
+
+    // Ativa explicitamente o perfil SSL leve (ChaCha20-Poly1305, X25519, ReleaseBuffers, NoCompression)
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt, true};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt, true};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    auto srv_opt = paping::net::TlsContextFactory::inspect_context_optimizations(server_ssl, true);
+    EXPECT_TRUE(srv_opt.lightweight_profile);
+    EXPECT_TRUE(srv_opt.release_buffers_enabled);
+    EXPECT_TRUE(srv_opt.no_compression_enabled);
+    EXPECT_TRUE(srv_opt.chacha20_prioritized);
+    EXPECT_EQ(srv_opt.session_cache_limit, 64);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    std::promise<std::string> pong_promise;
+    auto pong_future = pong_promise.get_future();
+    std::string server_cipher;
+    std::string client_cipher;
+
+    server.set_on_data_received([&server_cipher](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        server_cipher = session->negotiated_cipher();
+        std::string msg(data.begin(), data.end());
+        if (msg == "PING") {
+            session->send("PONG");
+        }
+    });
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&client, &client_cipher](const paping::net::PeerInfo& /*info*/) {
+        if (auto sess = client.session()) {
+            client_cipher = sess->negotiated_cipher();
+        }
+        client.send("PING");
+    });
+    client.set_on_data_received([&pong_promise](const std::vector<std::uint8_t>& data) {
+        pong_promise.set_value(std::string(data.begin(), data.end()));
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(pong_future.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(pong_future.get(), "PONG");
+    EXPECT_EQ(client_cipher, "TLS_CHACHA20_POLY1305_SHA256");
+    EXPECT_EQ(server_cipher, "TLS_CHACHA20_POLY1305_SHA256");
+
+    std::cout << "[US-13 SSL OK] Cipher negociado: " << client_cipher
+              << " | ReleaseBuffers: ON | NoCompression: ON | SessionCacheLimit: "
+              << srv_opt.session_cache_limit << " | Trigger PING -> PONG OK" << std::endl;
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
+
+// -----------------------------------------------------------------------------
+// [US-15 Task 3] Ajuste de socket.SO_SNDBUF e SO_RCVBUF e transferencia WAV
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US15_SocketBuffers_And_HighThroughputWavTransfer) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us15_wav";
+    fs::path src_dir = temp_root / "src";
+    fs::path dst_dir = temp_root / "dst";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(dst_dir);
+
+    // Simula gravacao WAV de 16 MB (cabecalho RIFF/WAVE + amostras PCM)
+    fs::path wav_file = src_dir / "sessao_protools.wav";
+    const std::size_t wav_size = 16 * 1024 * 1024;
+    std::vector<std::uint8_t> wav_bytes(wav_size);
+    const char riff_hdr[] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' '};
+    std::memcpy(wav_bytes.data(), riff_hdr, sizeof(riff_hdr));
+    for (std::size_t i = sizeof(riff_hdr); i < wav_size; ++i) {
+        wav_bytes[i] = static_cast<std::uint8_t>((i * 29 + 3) & 0xFF);
+    }
+    {
+        std::ofstream ofs(wav_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(wav_bytes.data()), static_cast<std::streamsize>(wav_bytes.size()));
+    }
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    paping::net::FileReceiver receiver(dst_dir);
+    std::promise<fs::path> saved_promise;
+    auto saved_future = saved_promise.get_future();
+
+    int server_sndbuf = 0;
+    int server_rcvbuf = 0;
+    server.set_on_peer_connected([&server_sndbuf, &server_rcvbuf](std::shared_ptr<paping::net::TlsSession> session, const paping::net::PeerInfo& /*peer*/) {
+        server_sndbuf = session->socket_send_buffer_size();
+        server_rcvbuf = session->socket_receive_buffer_size();
+    });
+
+    receiver.set_on_file_completed([&saved_promise](const fs::path& saved_path, std::uint64_t /*total*/) {
+        saved_promise.set_value(saved_path);
+    });
+
+    server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        receiver.handle_frame(session, data);
+    });
+
+    int client_sndbuf = 0;
+    int client_rcvbuf = 0;
+    auto start_ts = std::chrono::steady_clock::now();
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&client, &wav_file, &client_sndbuf, &client_rcvbuf, &start_ts](const paping::net::PeerInfo& /*info*/) {
+        if (auto sess = client.session()) {
+            client_sndbuf = sess->socket_send_buffer_size();
+            client_rcvbuf = sess->socket_receive_buffer_size();
+        }
+        start_ts = std::chrono::steady_clock::now();
+        std::string err;
+        bool started = paping::net::async_send_file(client.session(), wav_file, err, {}, paping::net::DEFAULT_FILE_CHUNK_SIZE);
+        EXPECT_TRUE(started) << err;
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(saved_future.wait_for(10s), std::future_status::ready);
+    auto end_ts = std::chrono::steady_clock::now();
+    fs::path received_wav = saved_future.get();
+
+    // Valida que SO_SNDBUF e SO_RCVBUF foram ajustados no socket TCP (>= 256 KB ou limite maximo do kernel)
+    EXPECT_GE(client_sndbuf, 256 * 1024);
+    EXPECT_GE(client_rcvbuf, 256 * 1024);
+    EXPECT_GE(server_sndbuf, 256 * 1024);
+    EXPECT_GE(server_rcvbuf, 256 * 1024);
+
+    // Valida ausencia total de corrupcao/ruido no arquivo WAV final
+    std::vector<std::uint8_t> final_wav;
+    std::string read_err;
+    ASSERT_TRUE(paping::net::read_binary_file(received_wav, final_wav, read_err)) << read_err;
+    EXPECT_EQ(final_wav, wav_bytes);
+
+    double secs = std::chrono::duration<double>(end_ts - start_ts).count();
+    double mb_per_sec = (secs > 0.0) ? ((static_cast<double>(wav_size) / (1024.0 * 1024.0)) / secs) : 0.0;
+    std::cout << "[US-15 OK] Client SO_SNDBUF=" << client_sndbuf << " B, SO_RCVBUF=" << client_rcvbuf
+              << " B | Server SO_SNDBUF=" << server_sndbuf << " B, SO_RCVBUF=" << server_rcvbuf
+              << " B | WAV 16 MB integro (" << mb_per_sec << " MB/s)" << std::endl;
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// -----------------------------------------------------------------------------
+// [US-13 Task 4] Scripts de inicializacao automatica no boot (Linux / systemd)
+// -----------------------------------------------------------------------------
+TEST_F(MtlsTransportTest, Test_US13_SystemdBootScriptsExistAndValid) {
+    namespace fs = std::filesystem;
+    fs::path root = fs::current_path();
+    while (!fs::exists(root / "scripts" / "paping.service") && root.has_parent_path() && root != root.parent_path()) {
+        root = root.parent_path();
+    }
+
+    fs::path unit_file = root / "scripts" / "paping.service";
+    fs::path install_script = root / "scripts" / "install_systemd_service.sh";
+
+    ASSERT_TRUE(fs::exists(unit_file)) << "Falta scripts/paping.service";
+    ASSERT_TRUE(fs::exists(install_script)) << "Falta scripts/install_systemd_service.sh";
+
+    std::ifstream ifs(unit_file);
+    std::string unit_content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    EXPECT_NE(unit_content.find("[Unit]"), std::string::npos);
+    EXPECT_NE(unit_content.find("[Service]"), std::string::npos);
+    EXPECT_NE(unit_content.find("[Install]"), std::string::npos);
+    EXPECT_NE(unit_content.find("--daemon"), std::string::npos);
+    EXPECT_NE(unit_content.find("--lightweight"), std::string::npos);
+    EXPECT_NE(unit_content.find("WantedBy=multi-user.target"), std::string::npos);
+
+    std::ifstream sfs(install_script);
+    std::string script_content((std::istreambuf_iterator<char>(sfs)), std::istreambuf_iterator<char>());
+    EXPECT_NE(script_content.find("systemctl enable"), std::string::npos);
+    EXPECT_NE(script_content.find("systemctl daemon-reload"), std::string::npos);
+
+#if !defined(_WIN32)
+    std::string cmd = "\"" + install_script.string() + "\" --dry-run > /dev/null 2>&1";
+    int ret = std::system(cmd.c_str());
+    EXPECT_EQ(ret, 0);
+#endif
+}
+
+
 

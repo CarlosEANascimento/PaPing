@@ -10,6 +10,18 @@
 #include <paping/common/memory_utils.hpp>
 
 namespace paping::net {
+
+    /**
+     * @brief [US-15] Tamanho alvo de buffer de socket TCP (SO_SNDBUF e SO_RCVBUF): 4 MB.
+     * Otimiza o throughput na rede LAN Gigabit (~100 MB/s+) reduzindo pausas na janela TCP.
+     */
+    inline constexpr int DEFAULT_SOCKET_BUFFER_SIZE = 4 * 1024 * 1024; // 4 MB
+
+    /**
+     * @brief [US-16] Verifica se um error_code representa uma interrupcao abrupta de rede (TCP RST / queda fisica).
+     */
+    [[nodiscard]] bool is_tcp_rst_or_network_interruption(const boost::system::error_code& ec) noexcept;
+
     struct PeerInfo {
         std::string ip;
         std::uint16_t port{0};
@@ -27,6 +39,10 @@ namespace paping::net {
          * ser repassado ao callback geral de dados (on_data_).
          */
         using ControlDataCallback = std::function<bool(const std::vector<std::uint8_t>&)>;
+        /**
+         * @brief [US-16] Callback notificado quando ocorre uma interrupcao abrupta (TCP RST / queda de cabo).
+         */
+        using InterruptCallback = std::function<void(const boost::system::error_code&, const std::string& context)>;
         using HandshakeFailCallback = std::function<void(const boost::system::error_code&, const boost::asio::ip::tcp::endpoint&)>;
         using DisconnectCallback = std::function<void()>;
         using WriteCompleteCallback = std::function<void(const boost::system::error_code&)>;
@@ -38,9 +54,39 @@ namespace paping::net {
             return stream_.lowest_layer();
         }
 
+        const SocketType::lowest_layer_type& lowest_layer() const {
+            return stream_.lowest_layer();
+        }
+
+        /**
+         * @brief [US-15] Configura SO_SNDBUF e SO_RCVBUF no socket TCP com fallback progressivo
+         * para o maior tamanho suportado pelo kernel do sistema operacional.
+         */
+        void configure_socket_buffers(
+            int sndbuf_bytes = DEFAULT_SOCKET_BUFFER_SIZE,
+            int rcvbuf_bytes = DEFAULT_SOCKET_BUFFER_SIZE
+        ) noexcept;
+
+        /**
+         * @brief [US-15] Retorna o tamanho efetivo atual de SO_SNDBUF configurado no socket.
+         */
+        [[nodiscard]] int socket_send_buffer_size() const noexcept;
+
+        /**
+         * @brief [US-15] Retorna o tamanho efetivo atual de SO_RCVBUF configurado no socket.
+         */
+        [[nodiscard]] int socket_receive_buffer_size() const noexcept;
+
+        /**
+         * @brief [US-13] Retorna o nome do cipher suite TLS 1.3 negociado (ex: TLS_CHACHA20_POLY1305_SHA256).
+         */
+        [[nodiscard]] std::string negotiated_cipher() const;
+
         void set_on_connected(ConnectedCallback cb) { on_connected_ = std::move(cb); }
         void set_on_data(DataCallback cb) { on_data_ = std::move(cb); }
         void set_on_control_data(ControlDataCallback cb) { on_control_data_ = std::move(cb); }
+        void set_on_interrupted(InterruptCallback cb) { on_interrupted_ = std::move(cb); }
+        void set_on_control_interrupted(InterruptCallback cb) { on_control_interrupted_ = std::move(cb); }
         void set_on_handshake_failed(HandshakeFailCallback cb) { on_handshake_failed_ = std::move(cb); }
         void set_on_disconnected(DisconnectCallback cb) { on_disconnected_ = std::move(cb); }
 
@@ -55,6 +101,8 @@ namespace paping::net {
         void close();
 
         [[nodiscard]] bool is_closed() const { return is_closed_; }
+        [[nodiscard]] bool was_interrupted_by_rst() const { return interrupted_by_rst_; }
+        [[nodiscard]] const boost::system::error_code& last_error() const { return last_error_; }
         [[nodiscard]] const PeerInfo& peer_info() const { return peer_info_; }
 
     private:
@@ -85,10 +133,14 @@ namespace paping::net {
         ConnectedCallback on_connected_;
         DataCallback on_data_;
         ControlDataCallback on_control_data_;
+        InterruptCallback on_interrupted_;
+        InterruptCallback on_control_interrupted_;
         HandshakeFailCallback on_handshake_failed_;
         DisconnectCallback on_disconnected_;
 
         bool is_closed_{false};
+        bool interrupted_by_rst_{false};
+        boost::system::error_code last_error_;
         static constexpr std::uint32_t MAX_PAYLOAD_SIZE = 16 * 1024 * 1024; // 16 MB max por frame
     };
-}
+} // namespace paping::net

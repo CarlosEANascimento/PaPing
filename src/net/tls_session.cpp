@@ -1,21 +1,111 @@
 #include <paping/net/tls_session.hpp>
 
+#include <array>
+#include <csignal>
 #include <iostream>
+#include <mutex>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
 namespace paping::net {
+
+    namespace {
+        /**
+         * @brief [US-16] Ignora SIGPIPE no Linux/POSIX para evitar crash fatal quando o peer envia TCP RST
+         * e o processo tenta escrever no socket antes de detectar o reset.
+         */
+        void ensure_sigpipe_ignored() noexcept {
+#if !defined(_WIN32)
+            static std::once_flag sigpipe_flag;
+            std::call_once(sigpipe_flag, []() {
+                std::signal(SIGPIPE, SIG_IGN);
+            });
+#endif
+        }
+    } // namespace
+
+    bool is_tcp_rst_or_network_interruption(const boost::system::error_code& ec) noexcept {
+        if (!ec) return false;
+        return ec == boost::asio::error::connection_reset ||
+               ec == boost::asio::error::broken_pipe ||
+               ec == boost::asio::error::connection_aborted ||
+               ec == boost::asio::error::network_reset ||
+               ec == boost::asio::error::network_down ||
+               ec == boost::asio::error::network_unreachable ||
+               ec == boost::asio::error::timed_out ||
+               ec == boost::asio::error::eof ||
+               ec == boost::asio::ssl::error::stream_truncated;
+    }
+
     TlsSession::TlsSession(boost::asio::ip::tcp::socket socket, boost::asio::ssl::context& ssl_ctx)
         : stream_(std::move(socket), ssl_ctx) {
+        ensure_sigpipe_ignored();
+
         boost::system::error_code ec;
-        // Otimizacao: tcp::no_delay para latencia < 100ms
+        // Otimizacao: tcp::no_delay para latencia < 100ms e keep_alive para detectar quedas de rede
         stream_.lowest_layer().set_option(boost::asio::ip::tcp::no_delay(true), ec);
         stream_.lowest_layer().set_option(boost::asio::socket_base::keep_alive(true), ec);
+
+        // [US-15] Aumenta SO_SNDBUF e SO_RCVBUF para maximo aproveitamento de LAN Gigabit (~100 MB/s+)
+        configure_socket_buffers(DEFAULT_SOCKET_BUFFER_SIZE, DEFAULT_SOCKET_BUFFER_SIZE);
+
         remote_endpoint_ = stream_.lowest_layer().remote_endpoint(ec);
     }
 
     TlsSession::~TlsSession() {
         close();
+    }
+
+    void TlsSession::configure_socket_buffers(int sndbuf_bytes, int rcvbuf_bytes) noexcept {
+        auto& sock = stream_.lowest_layer();
+        if (!sock.is_open()) return;
+
+        // Fallback progressivo caso o SO limite o valor maximo de setsockopt
+        auto apply_sndbuf = [&sock](int target) {
+            const std::array<int, 5> candidates = {target, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024};
+            for (int sz : candidates) {
+                if (sz <= 0 || sz > target) continue;
+                boost::system::error_code ec;
+                sock.set_option(boost::asio::socket_base::send_buffer_size(sz), ec);
+                if (!ec) return;
+            }
+        };
+
+        auto apply_rcvbuf = [&sock](int target) {
+            const std::array<int, 5> candidates = {target, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024};
+            for (int sz : candidates) {
+                if (sz <= 0 || sz > target) continue;
+                boost::system::error_code ec;
+                sock.set_option(boost::asio::socket_base::receive_buffer_size(sz), ec);
+                if (!ec) return;
+            }
+        };
+
+        apply_sndbuf(sndbuf_bytes);
+        apply_rcvbuf(rcvbuf_bytes);
+    }
+
+    int TlsSession::socket_send_buffer_size() const noexcept {
+        boost::system::error_code ec;
+        boost::asio::socket_base::send_buffer_size opt;
+        stream_.lowest_layer().get_option(opt, ec);
+        return ec ? 0 : opt.value();
+    }
+
+    int TlsSession::socket_receive_buffer_size() const noexcept {
+        boost::system::error_code ec;
+        boost::asio::socket_base::receive_buffer_size opt;
+        stream_.lowest_layer().get_option(opt, ec);
+        return ec ? 0 : opt.value();
+    }
+
+    std::string TlsSession::negotiated_cipher() const {
+        SSL* ssl = const_cast<SocketType&>(stream_).native_handle();
+        if (ssl == nullptr) {
+            return "";
+        }
+        const char* name = SSL_get_cipher_name(ssl);
+        return (name != nullptr) ? std::string(name) : "";
     }
 
     void TlsSession::extract_peer_info() {
@@ -166,12 +256,12 @@ namespace paping::net {
     void TlsSession::enqueue_packet(const void* data, std::size_t size, bool close_after, WriteCompleteCallback on_complete) {
         if (is_closed_) {
             if (on_complete) {
-                on_complete(boost::asio::error::operation_aborted);
+                on_complete(last_error_ ? last_error_ : boost::asio::error::operation_aborted);
             }
             return;
         }
 
-        // Constrói o pacote com framing: [Header (4B)][Payload]
+        // Constroi o pacote com framing: [Header (4B)][Payload]
         std::uint32_t net_size = paping::common::host_to_network32(static_cast<std::uint32_t>(size));
         OutgoingPacket packet;
         packet.buffer.resize(sizeof(net_size) + size);
@@ -190,7 +280,7 @@ namespace paping::net {
                 if (is_closed_) {
                     paping::common::secure_memzero(pkt.buffer.data(), pkt.buffer.size());
                     if (pkt.on_complete) {
-                        pkt.on_complete(boost::asio::error::operation_aborted);
+                        pkt.on_complete(last_error_ ? last_error_ : boost::asio::error::operation_aborted);
                     }
                     return;
                 }
@@ -275,10 +365,33 @@ namespace paping::net {
         );
     }
 
-    void TlsSession::handle_error(const boost::system::error_code& ec, const char* /*context*/) {
-        if (ec != boost::asio::error::operation_aborted && !is_closed_) {
-            close();
+    void TlsSession::handle_error(const boost::system::error_code& ec, const char* context) {
+        if (ec == boost::asio::error::operation_aborted || is_closed_) {
+            return;
         }
+
+        last_error_ = ec;
+        std::string ctx_str = (context != nullptr) ? std::string(context) : "io";
+
+        // [US-16] Tratamento explicito de interrupcao abrupta de rede (TCP RST / cabo removido / broken pipe)
+        if (is_tcp_rst_or_network_interruption(ec)) {
+            interrupted_by_rst_ = true;
+            std::cerr << "[mTLS TCP RST] Interrupcao abrupta detectada (" << ctx_str << ") com "
+                      << peer_info_.ip << ":" << peer_info_.port
+                      << " - Motivo: " << ec.message()
+                      << " (tratado sem crash fatal)." << std::endl;
+
+            if (on_control_interrupted_) {
+                auto ctrl_cb = on_control_interrupted_;
+                ctrl_cb(ec, ctx_str);
+            }
+            if (on_interrupted_) {
+                auto int_cb = on_interrupted_;
+                int_cb(ec, ctx_str);
+            }
+        }
+
+        close();
     }
 
     void TlsSession::close() {
@@ -298,11 +411,15 @@ namespace paping::net {
             socket.close(ec);
         }
 
-        // Higiene final de buffers pendentes
-        for (auto& pkt : write_queue_) {
+        // Higiene final de buffers pendentes e notificacao segura de callbacks de escrita
+        std::deque<OutgoingPacket> pending_writes;
+        pending_writes.swap(write_queue_);
+        for (auto& pkt : pending_writes) {
             paping::common::secure_memzero(pkt.buffer.data(), pkt.buffer.size());
+            if (pkt.on_complete) {
+                pkt.on_complete(last_error_ ? last_error_ : boost::asio::error::operation_aborted);
+            }
         }
-        write_queue_.clear();
 
         if (!read_buffer_.empty()) {
             paping::common::secure_memzero(read_buffer_.data(), read_buffer_.size());
@@ -310,9 +427,11 @@ namespace paping::net {
         }
 
         on_control_data_ = nullptr;
+        on_control_interrupted_ = nullptr;
 
         if (on_disconnected_) {
-            on_disconnected_();
+            auto disc_cb = on_disconnected_;
+            disc_cb();
         }
     }
-}
+} // namespace paping::net

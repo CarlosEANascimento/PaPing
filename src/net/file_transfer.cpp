@@ -340,6 +340,8 @@ namespace paping::net {
             std::function<void(bool, const std::string&)> on_finished;
             ChunkFrameMutatorFn chunk_mutator;
             std::shared_ptr<FileTransferStats> stats;
+            std::uint64_t last_acked_byte{0};
+            std::uint64_t in_flight_end_byte{0};
             std::uint32_t current_attempt{0};
             bool finished_called{false};
 
@@ -360,6 +362,7 @@ namespace paping::net {
                 finished_called = true;
                 if (session) {
                     session->set_on_control_data(nullptr);
+                    session->set_on_control_interrupted(nullptr);
                 }
                 if (stats) {
                     stats->peak_ram_bytes = std::max(stats->peak_ram_bytes, reader.peak_ram_usage());
@@ -370,6 +373,20 @@ namespace paping::net {
                 }
             }
 
+            void handle_network_interruption(const boost::system::error_code& ec, const std::string& where) {
+                if (finished_called) return;
+                if (stats) {
+                    stats->interrupted_by_rst = true;
+                    stats->stopped_at_byte = last_acked_byte;
+                }
+                std::string msg = "[US-16 TCP RST] Transferencia de '" + filename +
+                                  "' interrompida (" + where + ": " + ec.message() +
+                                  ") no byte " + std::to_string(last_acked_byte) +
+                                  ". Retome com --resume " + std::to_string(last_acked_byte) + ".";
+                std::cerr << msg << std::endl;
+                complete(false, msg);
+            }
+
             void build_and_send_chunk_frame(
                 std::uint32_t chunk_index,
                 std::uint64_t chunk_offset,
@@ -378,9 +395,12 @@ namespace paping::net {
                 std::uint32_t attempt
             ) {
                 if (!session || session->is_closed()) {
-                    complete(false, "Conexao encerrada durante o envio do arquivo.");
+                    complete(false, "Conexao encerrada durante o envio do arquivo no byte " +
+                                    std::to_string(last_acked_byte) + ".");
                     return;
                 }
+
+                in_flight_end_byte = chunk_offset + chunk_payload.size();
 
                 frame_buf.resize(FILE_CHUNK_HEADER_SIZE + chunk_payload.size());
                 frame_buf[0] = static_cast<std::uint8_t>(FileFrameType::FileChunk);
@@ -418,7 +438,12 @@ namespace paping::net {
                             paping::common::secure_memzero(self->frame_buf.data(), self->frame_buf.size());
                         }
                         if (ec) {
-                            self->complete(false, "Falha na escrita mTLS: " + ec.message());
+                            if (is_tcp_rst_or_network_interruption(ec)) {
+                                self->handle_network_interruption(ec, "write_chunk");
+                            } else {
+                                self->complete(false, "Falha na escrita mTLS no byte " +
+                                                      std::to_string(self->last_acked_byte) + ": " + ec.message());
+                            }
                         }
                     }
                 );
@@ -507,6 +532,8 @@ namespace paping::net {
         ctx->on_finished = std::move(on_finished);
         ctx->chunk_mutator = std::move(chunk_mutator);
         ctx->stats = std::move(out_stats);
+        ctx->last_acked_byte = resume_offset;
+        ctx->in_flight_end_byte = resume_offset;
 
         std::size_t effective_chunk_size = (chunk_size > 0) ? chunk_size : DEFAULT_FILE_CHUNK_SIZE;
         if (!ctx->reader.open(filepath, out_error, effective_chunk_size, resume_offset)) {
@@ -517,6 +544,11 @@ namespace paping::net {
             ctx->stats->peak_ram_bytes = ctx->reader.peak_ram_usage();
         }
 
+        // [US-16] Registra tratador de interrupcao abrupta (TCP RST) durante o envio do arquivo
+        session->set_on_control_interrupted([ctx](const boost::system::error_code& ec, const std::string& where) {
+            ctx->handle_network_interruption(ec, where);
+        });
+
         // Registra o interceptador de controle na sessao para processar ACK e NACK de cada chunk (US-14)
         session->set_on_control_data([ctx](const std::vector<std::uint8_t>& data) -> bool {
             if (data.empty()) return false;
@@ -525,6 +557,7 @@ namespace paping::net {
             if (tag == FileFrameType::FileChunkAck) {
                 // [0x06][uint32_t chunk_index]
                 if (data.size() >= 5) {
+                    ctx->last_acked_byte = ctx->in_flight_end_byte;
                     ctx->send_next_chunk();
                 }
                 return true;
@@ -658,6 +691,26 @@ namespace paping::net {
         }
         clean_receive_buffer();
         transfer_active_ = false;
+    }
+
+    std::uint64_t FileReceiver::handle_tcp_rst_interruption(const boost::system::error_code& ec) noexcept {
+        if (!transfer_active_) {
+            return 0;
+        }
+        std::uint64_t stopped_byte = received_bytes_;
+        std::string fname = current_filename_;
+        pause_for_resume();
+
+        std::string msg = "[US-16 TCP RST] Recebimento de '" + fname +
+                          "' interrompido no byte " + std::to_string(stopped_byte) +
+                          " (" + ec.message() + "). Arquivo parcial preservado para retomada.";
+        std::cerr << msg << std::endl;
+        if (on_error_) {
+            try {
+                on_error_(msg);
+            } catch (...) {}
+        }
+        return stopped_byte;
     }
 
     void FileReceiver::abort_current_transfer() {

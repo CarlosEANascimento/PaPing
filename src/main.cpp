@@ -418,6 +418,41 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                             " - " + ec.message());
         });
 
+    // --- Callback: interrupcao abrupta (TCP RST / queda de rede) [US-16] ---
+    server.set_on_peer_interrupted(
+        [&peers_mtx, &peers](std::shared_ptr<paping::net::TlsSession> session,
+                             const boost::system::error_code &ec,
+                             const std::string &context)
+        {
+            std::shared_ptr<paping::net::FileReceiver> peer_receiver;
+            std::string nick;
+            {
+                std::lock_guard<std::mutex> lk(peers_mtx);
+                auto it = std::find_if(peers.begin(), peers.end(),
+                                       [&session](const ConnectedPeer &p)
+                                       {
+                                           return p.session == session;
+                                       });
+                if (it != peers.end())
+                {
+                    peer_receiver = it->file_receiver;
+                    nick = it->nickname;
+                }
+            }
+            if (peer_receiver && peer_receiver->is_transfer_active())
+            {
+                std::uint64_t stopped_byte = peer_receiver->handle_tcp_rst_interruption(ec);
+                display_message("[Sistema] [US-16 TCP RST] Queda abrupta de '" + nick +
+                                "' (" + context + ") no byte " + std::to_string(stopped_byte) +
+                                ". Servidor ativo aguardando reconexao.");
+            }
+            else
+            {
+                display_message("[Sistema] [US-16 TCP RST] Conexao interrompida abruptamente (" +
+                                context + ": " + ec.message() + "). Servidor mantido ativo.");
+            }
+        });
+
     // --- Callback: peer desconectado ---
     server.set_on_peer_disconnected(
         [&peers_mtx, &peers](std::shared_ptr<paping::net::TlsSession> session)
@@ -706,6 +741,14 @@ static int run_client(const std::string &nickname, const std::string &host,
             io_ctx.stop();
         });
 
+    // --- Callback: interrupcao abrupta (TCP RST / queda de cabo) [US-16] ---
+    client.set_on_interrupted(
+        [](const boost::system::error_code &ec, const std::string &context)
+        {
+            display_message("[Sistema] [US-16 TCP RST] Conexao interrompida abruptamente (" +
+                            context + ": " + ec.message() + "). Encerramento seguro sem crash.");
+        });
+
     // --- Callback: desconectado do servidor ---
     client.set_on_disconnected(
         [&running, &conn_promise, &promise_set]()
@@ -956,17 +999,228 @@ static int run_broadcaster(const std::filesystem::path& certs_dir)
     return 0;
 }
 
+// === [US-13 / US-15 / US-16] MODO DAEMON HEADLESS (systemd / Raspberry Pi ARM) ===
+static int run_daemon(std::uint16_t port,
+                      const std::filesystem::path &certs_dir,
+                      bool lightweight)
+{
+    boost::asio::io_context io_ctx;
+
+    paping::net::TlsConfig server_cfg{
+        certs_dir / "ca.crt",
+        certs_dir / "server.crt",
+        certs_dir / "server.key",
+        std::nullopt,
+        lightweight};
+
+    auto ssl_ctx = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto ssl_info = paping::net::TlsContextFactory::inspect_context_optimizations(ssl_ctx, lightweight);
+
+    paping::net::TlsServer server(io_ctx, ssl_ctx, port);
+
+    server.set_on_peer_connected(
+        [](std::shared_ptr<paping::net::TlsSession> session, const paping::net::PeerInfo &peer)
+        {
+            std::cout << "[Daemon] Peer conectado: " << peer.ip << ":" << peer.port
+                      << " (CN: " << peer.common_name
+                      << " | Cipher: " << session->negotiated_cipher()
+                      << " | SO_SNDBUF: " << session->socket_send_buffer_size()
+                      << " B | SO_RCVBUF: " << session->socket_receive_buffer_size() << " B)"
+                      << std::endl;
+        });
+
+    server.set_on_data_received(
+        [](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t> &data)
+        {
+            std::string msg(data.begin(), data.end());
+            if (msg == "PING")
+            {
+                std::cout << "[Daemon] Trigger 'PING' recebido de " << session->peer_info().ip
+                          << " -> respondendo 'PONG' (Cipher: " << session->negotiated_cipher() << ")"
+                          << std::endl;
+                session->send("PONG");
+            }
+            else
+            {
+                std::cout << "[Daemon] Comando recebido de " << session->peer_info().ip
+                          << ": " << msg << std::endl;
+                session->send("ACK:" + msg);
+            }
+        });
+
+    server.set_on_peer_interrupted(
+        [](std::shared_ptr<paping::net::TlsSession>,
+           const boost::system::error_code &ec,
+           const std::string &context)
+        {
+            std::cerr << "[Daemon] [US-16 TCP RST] Interrupcao tratada com seguranca ("
+                      << context << ": " << ec.message() << "). Servico continua ativo."
+                      << std::endl;
+        });
+
+    server.set_on_handshake_failed(
+        [](const boost::system::error_code &ec, const boost::asio::ip::tcp::endpoint &ep)
+        {
+            std::cerr << "[Daemon] Handshake rejeitado de " << ep.address().to_string()
+                      << ":" << ep.port() << " - " << ec.message() << std::endl;
+        });
+
+    boost::asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
+    signals.async_wait([&server, &io_ctx](const boost::system::error_code &, int sig)
+                       {
+        std::cout << "\n[Daemon] Sinal " << sig << " recebido. Encerrando servico com seguranca..." << std::endl;
+        server.stop();
+        io_ctx.stop(); });
+
+    server.start();
+
+    std::cout << "[Daemon] Servico PaPing ativo na porta " << server.local_port() << std::endl;
+    std::cout << "[Daemon] Perfil SSL leve (US-13): " << (ssl_info.lightweight_profile ? "ATIVADO" : "PADRAO")
+              << " | Ciphers: " << ssl_info.preferred_ciphersuites
+              << " | ReleaseBuffers: " << (ssl_info.release_buffers_enabled ? "ON" : "OFF")
+              << " | NoCompression: " << (ssl_info.no_compression_enabled ? "ON" : "OFF")
+              << std::endl;
+
+    io_ctx.run();
+    (void)paping::net::cleanup_temp_files_in_dir(paping::net::get_downloads_directory());
+    return 0;
+}
+
+// === [US-13 / US-15] MODO PING — Envia trigger PING mTLS e exibe PONG, Cipher e Buffers ===
+static int run_ping(const std::string &host,
+                    std::uint16_t port,
+                    const std::filesystem::path &certs_dir,
+                    bool lightweight)
+{
+    boost::asio::io_context io_ctx;
+
+    paping::net::TlsConfig client_cfg{
+        certs_dir / "ca.crt",
+        certs_dir / "client.crt",
+        certs_dir / "client.key",
+        std::nullopt,
+        lightweight};
+
+    auto ssl_ctx = paping::net::TlsContextFactory::create_client_context(client_cfg);
+    paping::net::TlsClient client(io_ctx, ssl_ctx);
+
+    std::promise<std::string> pong_promise;
+    auto pong_future = pong_promise.get_future();
+    std::atomic<bool> done{false};
+    auto start_time = std::chrono::steady_clock::now();
+
+    std::string negotiated_cipher;
+    int sndbuf = 0;
+    int rcvbuf = 0;
+
+    client.set_on_connected([&](const paping::net::PeerInfo &peer)
+                            {
+        if (auto sess = client.session())
+        {
+            negotiated_cipher = sess->negotiated_cipher();
+            sndbuf = sess->socket_send_buffer_size();
+            rcvbuf = sess->socket_receive_buffer_size();
+        }
+        std::cout << "[PING] Conectado a " << host << ":" << port
+                  << " (CN: " << peer.common_name << ")" << std::endl;
+        start_time = std::chrono::steady_clock::now();
+        client.send("PING"); });
+
+    client.set_on_data_received([&](const std::vector<std::uint8_t> &data)
+                                {
+        if (!done.exchange(true))
+        {
+            pong_promise.set_value(std::string(data.begin(), data.end()));
+        } });
+
+    client.set_on_handshake_failed([&](const boost::system::error_code &ec, const boost::asio::ip::tcp::endpoint &)
+                                   {
+        if (!done.exchange(true))
+        {
+            pong_promise.set_value("ERRO:" + ec.message());
+        } });
+
+    client.set_on_disconnected([&]()
+                               {
+        if (!done.exchange(true))
+        {
+            pong_promise.set_value("ERRO:Desconectado antes da resposta.");
+        } });
+
+    client.async_connect(host, port, std::chrono::milliseconds(3000));
+    std::thread io_thread([&io_ctx]()
+                          { io_ctx.run(); });
+
+    std::string reply = "ERRO:Timeout";
+    if (pong_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready)
+    {
+        reply = pong_future.get();
+    }
+
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - start_time)
+                          .count();
+
+    client.disconnect();
+    io_ctx.stop();
+    if (io_thread.joinable())
+        io_thread.join();
+
+    if (reply == "PONG")
+    {
+        std::cout << "[PONG] Resposta recebida em " << elapsed_ms << " ms"
+                  << " | Cipher TLS 1.3: " << negotiated_cipher
+                  << " | SO_SNDBUF: " << sndbuf << " B"
+                  << " | SO_RCVBUF: " << rcvbuf << " B" << std::endl;
+        return 0;
+    }
+
+    std::cerr << "[ERRO] Falha no trigger PING: " << reply << std::endl;
+    return 1;
+}
+
 // === MAIN — Menu interativo ===
 int main(int argc, char *argv[])
 {
     enable_ansi_support();
-    
+
+    // Parse previo de flags opcionais globais (--certs <dir>, --lightweight, --port <porta>)
+    std::filesystem::path custom_certs_dir;
+    bool lightweight_flag = false;
+    std::uint16_t flag_port = 8443;
+    for (int i = 1; i < argc; ++i)
+    {
+        std::string arg = argv[i];
+        if (arg == "--lightweight" || arg == "--low-power")
+        {
+            lightweight_flag = true;
+        }
+        else if (arg == "--certs" && i + 1 < argc)
+        {
+            custom_certs_dir = argv[++i];
+        }
+        else if (arg == "--port" && i + 1 < argc)
+        {
+            try
+            {
+                int pv = std::stoi(argv[++i]);
+                if (pv > 0 && pv <= 65535)
+                {
+                    flag_port = static_cast<std::uint16_t>(pv);
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+
     std::cout << "========================================" << std::endl;
     std::cout << "   PaPing v0.1.0 - Comunicacao mTLS LAN " << std::endl;
     std::cout << "========================================" << std::endl;
 
     // Localiza certificados mTLS
-    auto certs_dir = find_certs_dir();
+    auto certs_dir = custom_certs_dir.empty() ? find_certs_dir() : custom_certs_dir;
     if (!std::filesystem::exists(certs_dir / "ca.crt"))
     {
         std::cerr << "[AVISO] Certificados nao encontrados em " << certs_dir
@@ -985,15 +1239,45 @@ int main(int argc, char *argv[])
             {
                 std::cout << "Uso:" << std::endl;
                 std::cout << "  paping --server [porta]"
-                          << "        Inicia o servidor mTLS" << std::endl;
+                          << "                    Inicia o servidor mTLS interativo" << std::endl;
+                std::cout << "  paping --daemon [--port N] [--lightweight]"
+                          << " Inicia o servidor headless (systemd/ARM)" << std::endl;
+                std::cout << "  paping --ping <host> [porta] [--lightweight]"
+                          << " Envia trigger PING mTLS e valida PONG" << std::endl;
                 std::cout << "  paping --client <host> [porta]"
-                          << " Conecta ao servidor" << std::endl;
+                          << "             Conecta ao servidor" << std::endl;
                 std::cout << "  paping --broadcast"
-                          << "             Dispara mensagens em lote" << std::endl;
+                          << "                         Dispara mensagens em lote" << std::endl;
                 std::cout << "  paping"
-                          << "                         Menu interativo"
+                          << "                                     Menu interativo"
                           << std::endl;
                 return 0;
+            }
+
+            if (mode == "--daemon")
+            {
+                return run_daemon(flag_port, certs_dir, lightweight_flag || paping::net::TlsContextFactory::is_arm_hardware());
+            }
+
+            if (mode == "--ping")
+            {
+                if (argc < 3)
+                {
+                    std::cerr << "[ERRO] Host obrigatorio. Ex: paping --ping 127.0.0.1 8443 --lightweight"
+                              << std::endl;
+                    return 1;
+                }
+                std::string host = argv[2];
+                std::uint16_t port = flag_port;
+                if (argc >= 4 && argv[3][0] != '-')
+                {
+                    int pv = std::stoi(argv[3]);
+                    if (pv > 0 && pv <= 65535)
+                    {
+                        port = static_cast<std::uint16_t>(pv);
+                    }
+                }
+                return run_ping(host, port, certs_dir, lightweight_flag);
             }
 
             if (mode == "--broadcast")

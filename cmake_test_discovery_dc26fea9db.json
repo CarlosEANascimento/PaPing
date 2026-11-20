@@ -1,5 +1,5 @@
 {
-  "tests": 15,
+  "tests": 19,
   "name": "AllTests",
   "testsuites": [
     {
@@ -15,7 +15,7 @@
     },
     {
       "name": "MtlsTransportTest",
-      "tests": 14,
+      "tests": 18,
       "testsuite": [
         {
           "name": "Test_Handshake_Success",
@@ -86,6 +86,26 @@
           "name": "Test_US18_NoTemporaryFilesLeftInCache",
           "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
           "line": 1021
+        },
+        {
+          "name": "Test_US16_TcpRst_HandledGracefullyAndLogsStoppedByte",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 1103
+        },
+        {
+          "name": "Test_US13_LightweightSslOptimization_And_PingTrigger",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 1222
+        },
+        {
+          "name": "Test_US15_SocketBuffers_And_HighThroughputWavTransfer",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 1288
+        },
+        {
+          "name": "Test_US13_SystemdBootScriptsExistAndValid",
+          "file": "\/home\/user\/Projects\/PaPing\/tests\/test_mtls_transport.cpp",
+          "line": 1392
         }
       ]
     }

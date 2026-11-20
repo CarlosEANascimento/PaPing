@@ -231,6 +231,8 @@ namespace paping::net {
         std::uint32_t chunks_retransmitted{0};
         std::uint64_t bytes_sent{0};
         std::size_t peak_ram_bytes{0};
+        bool interrupted_by_rst{false};    // [US-16] true se houve interrupcao abrupta (TCP RST)
+        std::uint64_t stopped_at_byte{0};  // [US-16] byte exato onde a transferencia parou
     };
 
     /**
@@ -364,6 +366,15 @@ namespace paping::net {
         void pause_for_resume() noexcept;
 
         /**
+         * @brief [US-16] Trata uma interrupcao abrupta de rede (TCP RST / queda de cabo) durante
+         * o recebimento, emitindo log com o byte exato em que parou e preservando o arquivo parcial
+         * para retomada sem causar crash fatal.
+         *
+         * @return Byte exato onde o recebimento foi interrompido (0 se nao havia transferencia ativa)
+         */
+        std::uint64_t handle_tcp_rst_interruption(const boost::system::error_code& ec) noexcept;
+
+        /**
          * @brief Cancela e limpa qualquer recebimento em andamento (zerando buffer RAM e removendo arquivo parcial).
          */
         void abort_current_transfer();
@@ -379,6 +390,7 @@ namespace paping::net {
         [[nodiscard]] bool has_temp_files_in_cache() const noexcept;
 
         // Getters de estado e diagnostico para testes
+        [[nodiscard]] bool is_transfer_active() const noexcept { return transfer_active_; }
         [[nodiscard]] std::uint64_t received_bytes() const noexcept { return received_bytes_; }
         [[nodiscard]] std::uint32_t verified_chunks_count() const noexcept { return verified_chunks_count_; }
         [[nodiscard]] std::uint32_t corrupted_chunks_count() const noexcept { return corrupted_chunks_count_; }

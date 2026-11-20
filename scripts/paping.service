@@ -1,0 +1,29 @@
+# ==============================================================================
+# [US-13] Unidade systemd para inicializacao automatica do PaPing no boot (Linux)
+# Otimizado para Raspberry Pi / Raspbian (ARM) e servidores Linux headless
+# ==============================================================================
+
+[Unit]
+Description=PaPing - Servico P2P mTLS LAN/IoT (Modo Daemon Leve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/paping
+ExecStart=/opt/paping/paping --daemon --port 8443 --lightweight --certs /opt/paping/certs
+Restart=on-failure
+RestartSec=5
+
+# Otimizacoes e protecoes para hardwares leves (Raspberry Pi / ARM)
+MemoryMax=100M
+CPUQuota=50%
+NoNewPrivileges=true
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=paping
+
+[Install]
+WantedBy=multi-user.target

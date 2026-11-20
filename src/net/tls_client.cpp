@@ -92,13 +92,21 @@ namespace paping::net {
                             }                                                                                                                                    
                         });                                                                                                                                      
 
-                        session_->set_on_handshake_failed([this](const boost::system::error_code& err, const boost::asio::ip::tcp::endpoint& endpoint) {         
-                            connect_timer_.cancel();                                                                                                             
-                            is_connected_ = false;                                                                                                               
-                            if (on_handshake_failed_) {                                                                                                          
-                                on_handshake_failed_(err, endpoint);                                                                                             
-                            }                                                                                                                                    
-                        });                                                                                                                                      
+                        session_->set_on_handshake_failed([this](const boost::system::error_code& err, const boost::asio::ip::tcp::endpoint& endpoint) {
+                            connect_timer_.cancel();
+                            is_connected_ = false;
+                            if (on_handshake_failed_) {
+                                on_handshake_failed_(err, endpoint);
+                            }
+                        });
+
+                        session_->set_on_interrupted([this](const boost::system::error_code& err, const std::string& ctx) {
+                            connect_timer_.cancel();
+                            is_connected_ = false;
+                            if (on_interrupted_) {
+                                on_interrupted_(err, ctx);
+                            }
+                        });
 
                         session_->set_on_disconnected([this]() {                                                                                                 
                             is_connected_ = false;                                                                                                               

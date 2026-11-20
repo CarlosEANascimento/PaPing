@@ -15,6 +15,7 @@ namespace paping::net {
         using ConnectedHandler = std::function<void(const PeerInfo&)>;
         using DataReceivedHandler = std::function<void(const std::vector<std::uint8_t>&)>;
         using HandshakeFailedHandler = std::function<void(const boost::system::error_code&, const boost::asio::ip::tcp::endpoint&)>;
+        using InterruptedHandler = std::function<void(const boost::system::error_code&, const std::string&)>;
         using DisconnectedHandler = std::function<void()>;
 
         TlsClient(boost::asio::io_context& io_ctx, boost::asio::ssl::context& ssl_ctx);
@@ -32,6 +33,7 @@ namespace paping::net {
         void set_on_connected(ConnectedHandler cb) { on_connected_ = std::move(cb); }
         void set_on_data_received(DataReceivedHandler cb) { on_data_received_ = std::move(cb); }
         void set_on_handshake_failed(HandshakeFailedHandler cb) { on_handshake_failed_ = std::move(cb); }
+        void set_on_interrupted(InterruptedHandler cb) { on_interrupted_ = std::move(cb); }
         void set_on_disconnected(DisconnectedHandler cb) { on_disconnected_ = std::move(cb); }
 
     private:
@@ -48,6 +50,7 @@ namespace paping::net {
         ConnectedHandler on_connected_;
         DataReceivedHandler on_data_received_;
         HandshakeFailedHandler on_handshake_failed_;
+        InterruptedHandler on_interrupted_;
         DisconnectedHandler on_disconnected_;
     };
 } // namespace paping::net

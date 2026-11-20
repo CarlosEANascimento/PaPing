@@ -9,6 +9,8 @@ namespace paping::net {
         boost::system::error_code ec;
         // Permite reutilizacao imediata de porta
         acceptor_.set_option(boost::asio::ip::tcp::acceptor::reuse_address(true), ec);
+        // [US-15] Configura SO_RCVBUF no acceptor para heranca pelos sockets aceitos (LAN Gigabit)
+        acceptor_.set_option(boost::asio::socket_base::receive_buffer_size(DEFAULT_SOCKET_BUFFER_SIZE), ec);
     }
 
     TlsServer::~TlsServer() {
@@ -60,6 +62,12 @@ namespace paping::net {
                     session->set_on_handshake_failed([this](const boost::system::error_code& err, const boost::asio::ip::tcp::endpoint& ep) {
                         if (on_handshake_failed_) {
                             on_handshake_failed_(err, ep);
+                        }
+                    });
+
+                    session->set_on_interrupted([this, session](const boost::system::error_code& err, const std::string& ctx) {
+                        if (on_peer_interrupted_) {
+                            on_peer_interrupted_(session, err, ctx);
                         }
                     });
 
