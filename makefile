@@ -43,6 +43,11 @@ configure:
 		cmake -B $(BUILD_DIR) -S . \
 			-DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 			-DCMAKE_TOOLCHAIN_FILE="$(VCPKG_TOOLCHAIN)"; \
+	elif [ -d "$(BUILD_DIR)/vcpkg_installed/x64-linux" ]; then \
+		echo "$(YELLOW)[AVISO] Toolchain vcpkg nao encontrado em $(VCPKG_TOOLCHAIN). Usando pacotes locais em $(BUILD_DIR)/vcpkg_installed/x64-linux.$(RESET)"; \
+		cmake -B $(BUILD_DIR) -S . \
+			-DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+			-DCMAKE_PREFIX_PATH="$(CURDIR)/$(BUILD_DIR)/vcpkg_installed/x64-linux"; \
 	else \
 		echo "$(YELLOW)[AVISO] vcpkg nao encontrado em $(VCPKG_TOOLCHAIN). Usando pacotes do sistema.$(RESET)"; \
 		cmake -B $(BUILD_DIR) -S . \

@@ -30,15 +30,20 @@ struct ConnectedPeer
 
 // === Helpers de terminal ===
 
-// Retorna a hora atual formatada (HH:MM:SS)
+// Retorna a hora atual formatada (HH:MM:SS) de forma thread-safe
 static std::string get_current_time()
 {
     auto now = std::chrono::system_clock::now();
     std::time_t now_c = std::chrono::system_clock::to_time_t(now);
-    std::tm *now_tm = std::localtime(&now_c);
+    std::tm tm_buf{};
+#if defined(_WIN32)
+    localtime_s(&tm_buf, &now_c);
+#else
+    localtime_r(&now_c, &tm_buf);
+#endif
 
-    char buffer[20];
-    std::strftime(buffer, sizeof(buffer), "%H:%M:%S", now_tm);
+    char buffer[20] = {0};
+    std::strftime(buffer, sizeof(buffer), "%H:%M:%S", &tm_buf);
     return std::string(buffer);
 }
 
@@ -183,6 +188,22 @@ static std::string describe_tls_channel(const paping::net::PeerInfo &peer)
 {
     return (peer.tls_version.empty() ? std::string("TLS ?") : peer.tls_version) + ", " +
            (peer.cipher_suite.empty() ? std::string("cipher ?") : peer.cipher_suite);
+}
+
+// === [US-14] Exibicao da barra de progresso em % visual no terminal ===
+static void display_transfer_progress(
+    const std::string &label,
+    std::uint64_t transferred_bytes,
+    std::uint64_t total_bytes)
+{
+    clear_current_line();
+    std::cout << "[" << get_current_time() << "] [Progresso] " << label << " "
+              << paping::net::format_progress_bar(transferred_bytes, total_bytes)
+              << std::flush;
+    if (total_bytes == 0 || transferred_bytes >= total_bytes)
+    {
+        std::cout << std::endl << "> " << std::flush;
+    }
 }
 
 // === [US-22] Exibicao dos hashes MD5/SHA256 calculados no carregamento/recebimento ===
@@ -382,6 +403,11 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                         {
                             // [US-18] Mensagens de erro/recusa tambem tem o nome do arquivo mascarado
                             display_message(paping::net::mask_filenames_in_message(err_msg));
+                        });
+                    receiver->set_on_file_progress(
+                        [](std::uint64_t done_bytes, std::uint64_t total_bytes, int /*pct*/)
+                        {
+                            display_transfer_progress("Recebendo", done_bytes, total_bytes);
                         });
                     peers.push_back({session, "", false, peer.ip, std::move(receiver)});
                 }
@@ -706,7 +732,11 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                             paping::net::DEFAULT_FILE_CHUNK_SIZE,
                             resume_offset,
                             {},
-                            stats))
+                            stats,
+                            [masked_name](std::uint64_t done_bytes, std::uint64_t total_bytes, int /*pct*/)
+                            {
+                                display_transfer_progress("Enviando '" + masked_name + "'", done_bytes, total_bytes);
+                            }))
                     {
                         // A mensagem original do erro contem o caminho completo; exibe apenas o nome mascarado
                         display_message("[ERRO] Nao foi possivel carregar o arquivo '" + masked_name + "'.");
@@ -716,10 +746,10 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                 continue;
             }
 
-            // Formata e faz broadcast da mensagem do adm
-            std::string admin_formatted = "[" + admin_nick + "@Local] " + line;
-            std::string public_formatted = "[" + admin_nick + "] " + line;
-            std::string formatted = "[" + admin_nick + "] " + process_escapes(line);
+            // [US-11] Formata com suporte a ANSI escape codes (\n, \t, \e) e faz broadcast da mensagem do adm
+            std::string processed_line = process_escapes(line);
+            std::string admin_formatted = "[" + admin_nick + "@Local] " + processed_line;
+            std::string public_formatted = "[" + admin_nick + "] " + processed_line;
             {
                 std::lock_guard<std::mutex> lk(peers_mtx);
                 for (auto &p : peers)
@@ -732,6 +762,12 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
             }
             // Exibe localmente para o admin ver o timestamp e a msg automatica
             display_message("\x01" + admin_formatted);
+
+            // [US-23] Higiene de RAM: limpa strings temporarias de mensagem apos transmissao
+            paping::common::secure_memzero(line.data(), line.size());
+            paping::common::secure_memzero(processed_line.data(), processed_line.size());
+            paping::common::secure_memzero(admin_formatted.data(), admin_formatted.size());
+            paping::common::secure_memzero(public_formatted.data(), public_formatted.size());
         }
     }
 
@@ -811,6 +847,11 @@ static int run_client(const std::string &nickname, const std::string &host,
             {
                 running.store(false);
             }
+        });
+    file_receiver.set_on_file_progress(
+        [](std::uint64_t done_bytes, std::uint64_t total_bytes, int /*pct*/)
+        {
+            display_transfer_progress("Recebendo", done_bytes, total_bytes);
         });
 
     std::promise<bool> conn_promise;
@@ -981,7 +1022,11 @@ static int run_client(const std::string &nickname, const std::string &host,
                         paping::net::DEFAULT_FILE_CHUNK_SIZE,
                         resume_offset,
                         {},
-                        stats))
+                        stats,
+                        [](std::uint64_t done_bytes, std::uint64_t total_bytes, int /*pct*/)
+                        {
+                            display_transfer_progress("Enviando", done_bytes, total_bytes);
+                        }))
                 {
                     display_message("[ERRO] " + err);
                 }
@@ -990,8 +1035,11 @@ static int run_client(const std::string &nickname, const std::string &host,
         }
         if (connected.load())
         {
-            client.send(process_escapes(line));
+            std::string processed = process_escapes(line);
+            client.send(processed);
+            paping::common::secure_memzero(processed.data(), processed.size());
         }
+        paping::common::secure_memzero(line.data(), line.size());
         std::cout << "> " << std::flush;
     }
 
@@ -1058,15 +1106,45 @@ static void broadcast_to_ip(const std::string& ip, std::uint16_t port, const std
 
     if (ok)
     {
-        client.send("Broadcaster");
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        client.send(message);
+        auto sess = client.session();
+        std::promise<bool> sent_promise;
+        auto sent_future = sent_promise.get_future();
+        std::atomic<bool> sent_set{false};
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
+        if (sess)
         {
-            std::lock_guard<std::mutex> lk(print_mtx);
+            const std::string nick = "Broadcaster";
+            sess->send(nick);
+            sess->send_with_callback(
+                message.data(),
+                message.size(),
+                [&sent_promise, &sent_set](const boost::system::error_code &ec)
+                {
+                    if (!sent_set.exchange(true))
+                    {
+                        sent_promise.set_value(!ec);
+                    }
+                });
+        }
+        else
+        {
+            sent_promise.set_value(false);
+        }
+
+        bool write_ok = false;
+        if (sent_future.wait_for(std::chrono::seconds(3)) == std::future_status::ready)
+        {
+            write_ok = sent_future.get();
+        }
+
+        std::lock_guard<std::mutex> lk(print_mtx);
+        if (write_ok)
+        {
             std::cout << "[OK] Mensagem enviada para " << ip << ":" << port << std::endl;
+        }
+        else
+        {
+            std::cout << "[FALHA] Erro ao transmitir mensagem para " << ip << ":" << port << std::endl;
         }
     }
     else

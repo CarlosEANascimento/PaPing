@@ -25,8 +25,32 @@ namespace paping::net {
     } // namespace
 
     // ============================================================================
-    // Checksum CRC32 (US-14)
+    // Barra de Progresso Visual (US-14) e Checksum CRC32 (US-14)
     // ============================================================================
+
+    std::string format_progress_bar(
+        std::uint64_t transferred_bytes,
+        std::uint64_t total_bytes,
+        std::size_t bar_width
+    ) {
+        if (bar_width == 0) {
+            bar_width = 20;
+        }
+        std::uint64_t clamped = (total_bytes > 0) ? std::min(transferred_bytes, total_bytes) : 0;
+        int percent = (total_bytes > 0)
+            ? static_cast<int>((clamped * 100ULL) / total_bytes)
+            : 100;
+        std::size_t filled = (total_bytes > 0)
+            ? static_cast<std::size_t>((clamped * bar_width) / total_bytes)
+            : bar_width;
+
+        std::string bar = "[";
+        bar.append(filled, '#');
+        bar.append(bar_width - filled, '-');
+        bar += "] " + std::to_string(percent) + "% (" +
+               std::to_string(clamped) + "/" + std::to_string(total_bytes) + " B)";
+        return bar;
+    }
 
     std::uint32_t compute_chunk_checksum(const std::uint8_t* data, std::size_t length) noexcept {
         if (data == nullptr || length == 0) {
@@ -76,6 +100,32 @@ namespace paping::net {
         return folder_name == "Downloads";
     }
 
+    namespace {
+        void overwrite_and_remove_file(const std::filesystem::path& file_path) noexcept {
+            std::error_code ec;
+            if (!std::filesystem::exists(file_path, ec) || !std::filesystem::is_regular_file(file_path, ec)) {
+                return;
+            }
+            auto fsize = std::filesystem::file_size(file_path, ec);
+            if (!ec && fsize > 0) {
+                if (std::FILE* fp = std::fopen(file_path.string().c_str(), "r+b")) {
+                    std::vector<std::uint8_t> zeros(std::min<std::uint64_t>(fsize, 64 * 1024), 0);
+                    std::uint64_t rem = fsize;
+                    while (rem > 0) {
+                        std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(rem, zeros.size()));
+                        if (std::fwrite(zeros.data(), 1, chunk, fp) != chunk) {
+                            break;
+                        }
+                        rem -= chunk;
+                    }
+                    std::fflush(fp);
+                    std::fclose(fp);
+                }
+            }
+            std::filesystem::remove(file_path, ec);
+        }
+    } // namespace
+
     std::size_t cleanup_temp_files_in_dir(const std::filesystem::path& dir_path) noexcept {
         std::error_code ec;
         if (!std::filesystem::exists(dir_path, ec) || !std::filesystem::is_directory(dir_path, ec)) {
@@ -87,7 +137,9 @@ namespace paping::net {
             if (ec) break;
             std::error_code entry_ec;
             if (entry.is_regular_file(entry_ec) && entry.path().extension() == ".tmp") {
-                if (std::filesystem::remove(entry.path(), entry_ec) && !entry_ec) {
+                auto p = entry.path();
+                overwrite_and_remove_file(p);
+                if (!std::filesystem::exists(p, entry_ec)) {
                     ++removed_count;
                 }
             }
@@ -553,6 +605,7 @@ namespace paping::net {
             std::string filename;
             std::vector<std::uint8_t> frame_buf;
             std::function<void(bool, const std::string&)> on_finished;
+            FileProgressCallback on_progress;
             ChunkFrameMutatorFn chunk_mutator;
             std::shared_ptr<FileTransferStats> stats;
             std::uint64_t last_acked_byte{0};
@@ -742,7 +795,8 @@ namespace paping::net {
         std::size_t chunk_size,
         std::uint64_t resume_offset,
         ChunkFrameMutatorFn chunk_mutator,
-        std::shared_ptr<FileTransferStats> out_stats
+        std::shared_ptr<FileTransferStats> out_stats,
+        FileProgressCallback on_progress
     ) {
         if (!session || session->is_closed()) {
             out_error = "Sessao mTLS inativa ou fechada.";
@@ -759,6 +813,7 @@ namespace paping::net {
         ctx->session = session;
         ctx->filename = filename;
         ctx->on_finished = std::move(on_finished);
+        ctx->on_progress = std::move(on_progress);
         ctx->chunk_mutator = std::move(chunk_mutator);
         ctx->stats = std::move(out_stats);
         ctx->last_acked_byte = resume_offset;
@@ -797,6 +852,11 @@ namespace paping::net {
                 // [0x06][uint32_t chunk_index]
                 if (data.size() >= 5) {
                     ctx->last_acked_byte = ctx->in_flight_end_byte;
+                    if (ctx->on_progress) {
+                        std::uint64_t total = ctx->reader.total_size();
+                        int pct = (total > 0) ? static_cast<int>((ctx->last_acked_byte * 100ULL) / total) : 100;
+                        ctx->on_progress(ctx->last_acked_byte, total, pct);
+                    }
                     ctx->send_next_chunk();
                 }
                 return true;
@@ -915,10 +975,10 @@ namespace paping::net {
         }
         std::error_code ec;
         if (!current_temp_filepath_.empty()) {
-            std::filesystem::remove(current_temp_filepath_, ec);
+            overwrite_and_remove_file(current_temp_filepath_);
         }
         if (transfer_active_ && !current_filepath_.empty()) {
-            std::filesystem::remove(current_filepath_, ec);
+            overwrite_and_remove_file(current_filepath_);
         }
     }
 
@@ -1237,6 +1297,13 @@ namespace paping::net {
                 }
 
                 received_bytes_ = std::max(received_bytes_, chunk_offset + written);
+
+                if (on_progress_) {
+                    int pct = (expected_size_ > 0)
+                        ? static_cast<int>((received_bytes_ * 100ULL) / expected_size_)
+                        : 100;
+                    on_progress_(received_bytes_, expected_size_, pct);
+                }
 
                 // [US-22] Alimenta o hash incremental com o bloco ja validado (CRC32) e gravado.
                 // Como o protocolo e stop-and-wait (ACK por chunk), os blocos chegam em ordem;

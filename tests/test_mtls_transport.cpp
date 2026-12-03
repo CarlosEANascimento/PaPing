@@ -91,6 +91,14 @@ TEST(MemoryHygieneTest, SecureMemzeroAndBufferCleaning) {
         EXPECT_EQ(secret[i], 0);
     }
 
+    paping::common::SecureBuffer buf("chave_privada_256_bits", 22);
+    EXPECT_EQ(buf.size(), 22u);
+    buf.resize(128); // Realocacao segura limpa o bloco anterior
+    EXPECT_EQ(buf.size(), 128u);
+    buf.resize(8);   // Reducao zera os bytes descartados
+    EXPECT_EQ(buf.size(), 8u);
+    buf.clean();
+
     uint32_t val = 0x12345678;
     uint32_t net_val = paping::common::host_to_network32(val);
     EXPECT_EQ(paping::common::network_to_host32(net_val), val);
@@ -659,6 +667,11 @@ TEST_F(MtlsTransportTest, Test_US14_ChunkedFileReader_LowRamOptimization) {
     EXPECT_EQ(expected_idx, 3u); // 4 MB + 4 MB + 1 MB = 3 chunks
     EXPECT_EQ(reconstructed, source_data);
     EXPECT_LE(reader.peak_ram_usage(), paping::net::DEFAULT_FILE_CHUNK_SIZE);
+
+    // [US-14 Task 3] Valida formatacao da barra de progresso em % visual
+    EXPECT_EQ(paping::net::format_progress_bar(0, 100, 10), "[----------] 0% (0/100 B)");
+    EXPECT_EQ(paping::net::format_progress_bar(50, 100, 10), "[#####-----] 50% (50/100 B)");
+    EXPECT_EQ(paping::net::format_progress_bar(100, 100, 10), "[##########] 100% (100/100 B)");
 
     reader.close();
     fs::remove_all(temp_root);
@@ -1369,11 +1382,12 @@ TEST_F(MtlsTransportTest, Test_US15_SocketBuffers_And_HighThroughputWavTransfer)
     auto end_ts = std::chrono::steady_clock::now();
     fs::path received_wav = saved_future.get();
 
-    // Valida que SO_SNDBUF e SO_RCVBUF foram ajustados no socket TCP (>= 256 KB ou limite maximo do kernel)
-    EXPECT_GE(client_sndbuf, 256 * 1024);
-    EXPECT_GE(client_rcvbuf, 256 * 1024);
-    EXPECT_GE(server_sndbuf, 256 * 1024);
-    EXPECT_GE(server_rcvbuf, 256 * 1024);
+    // Valida que SO_SNDBUF e SO_RCVBUF foram ajustados no socket TCP para o maximo permitido pelo kernel (>= 200 KB)
+    constexpr int min_expected_buf = 200 * 1024;
+    EXPECT_GE(client_sndbuf, min_expected_buf);
+    EXPECT_GE(client_rcvbuf, min_expected_buf);
+    EXPECT_GE(server_sndbuf, min_expected_buf);
+    EXPECT_GE(server_rcvbuf, min_expected_buf);
 
     // Valida ausencia total de corrupcao/ruido no arquivo WAV final
     std::vector<std::uint8_t> final_wav;

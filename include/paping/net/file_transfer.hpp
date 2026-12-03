@@ -74,6 +74,30 @@ namespace paping::net {
     // ============================================================================
 
     /**
+     * @brief [US-14] Formata uma barra de progresso em % visual para exibicao no terminal.
+     * Exemplo: "[##########----------] 50% (5242880/10485760 B)"
+     *
+     * @param transferred_bytes Quantidade de bytes ja transferidos/confirmados
+     * @param total_bytes Tamanho total do arquivo em bytes
+     * @param bar_width Largura interna da barra em caracteres (padrao: 20)
+     * @return String formatada com a barra visual e percentual
+     */
+    [[nodiscard]] std::string format_progress_bar(
+        std::uint64_t transferred_bytes,
+        std::uint64_t total_bytes,
+        std::size_t bar_width = 20
+    );
+
+    /**
+     * @brief [US-14] Callback opcional notificado a cada avanco percentual da transferencia.
+     */
+    using FileProgressCallback = std::function<void(
+        std::uint64_t transferred_bytes,
+        std::uint64_t total_bytes,
+        int percent
+    )>;
+
+    /**
      * @brief [US-14] Calcula o checksum CRC32 (IEEE 802.3) de um bloco de bytes.
      * Usado para validar individualmente cada chunk enviado/recebido e solicitar
      * reenvio apenas do bloco que apresentar falha de integridade.
@@ -411,7 +435,8 @@ namespace paping::net {
         std::size_t chunk_size = DEFAULT_FILE_CHUNK_SIZE,
         std::uint64_t resume_offset = 0,
         ChunkFrameMutatorFn chunk_mutator = {},
-        std::shared_ptr<FileTransferStats> out_stats = nullptr
+        std::shared_ptr<FileTransferStats> out_stats = nullptr,
+        FileProgressCallback on_progress = {}
     );
 
     // ============================================================================
@@ -487,6 +512,7 @@ namespace paping::net {
         void set_on_file_completed(FileCompletedCallback cb) { on_completed_ = std::move(cb); }
         void set_on_file_error(FileErrorCallback cb) { on_error_ = std::move(cb); }
         void set_on_file_accept(FileAcceptCallback cb) { on_accept_ = std::move(cb); }
+        void set_on_file_progress(FileProgressCallback cb) { on_progress_ = std::move(cb); }
 
         /**
          * @brief Processa um frame do protocolo de arquivos (0x02..0x07).
@@ -566,6 +592,7 @@ namespace paping::net {
         FileCompletedCallback on_completed_;
         FileErrorCallback on_error_;
         FileAcceptCallback on_accept_;
+        FileProgressCallback on_progress_;
 
         // Buffer de RAM reutilizado por chunk com limpeza criptografica (US-14 e US-17)
         paping::common::SecureBuffer chunk_ram_buffer_;

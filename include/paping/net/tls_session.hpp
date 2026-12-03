@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <deque>
@@ -84,13 +85,34 @@ namespace paping::net {
          */
         [[nodiscard]] std::string negotiated_cipher() const;
 
-        void set_on_connected(ConnectedCallback cb) { on_connected_ = std::move(cb); }
-        void set_on_data(DataCallback cb) { on_data_ = std::move(cb); }
-        void set_on_control_data(ControlDataCallback cb) { on_control_data_ = std::move(cb); }
-        void set_on_interrupted(InterruptCallback cb) { on_interrupted_ = std::move(cb); }
-        void set_on_control_interrupted(InterruptCallback cb) { on_control_interrupted_ = std::move(cb); }
-        void set_on_handshake_failed(HandshakeFailCallback cb) { on_handshake_failed_ = std::move(cb); }
-        void set_on_disconnected(DisconnectCallback cb) { on_disconnected_ = std::move(cb); }
+        void set_on_connected(ConnectedCallback cb) {
+            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+            on_connected_ = std::move(cb);
+        }
+        void set_on_data(DataCallback cb) {
+            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+            on_data_ = std::move(cb);
+        }
+        void set_on_control_data(ControlDataCallback cb) {
+            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+            on_control_data_ = std::move(cb);
+        }
+        void set_on_interrupted(InterruptCallback cb) {
+            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+            on_interrupted_ = std::move(cb);
+        }
+        void set_on_control_interrupted(InterruptCallback cb) {
+            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+            on_control_interrupted_ = std::move(cb);
+        }
+        void set_on_handshake_failed(HandshakeFailCallback cb) {
+            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+            on_handshake_failed_ = std::move(cb);
+        }
+        void set_on_disconnected(DisconnectCallback cb) {
+            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+            on_disconnected_ = std::move(cb);
+        }
 
         void start_server_handshake();
         void start_client_handshake();
@@ -137,6 +159,7 @@ namespace paping::net {
 
         std::deque<OutgoingPacket> write_queue_;
 
+        mutable std::mutex callbacks_mtx_;
         ConnectedCallback on_connected_;
         DataCallback on_data_;
         ControlDataCallback on_control_data_;

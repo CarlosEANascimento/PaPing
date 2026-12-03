@@ -192,16 +192,26 @@ namespace paping::net {
                     // [US-23] Encriptacao TLS 1.3 obrigatoria: qualquer outra versao e derrubada
                     std::cerr << "[mTLS Audit] Sessao rejeitada: protocolo negociado diferente de TLS 1.3 ("
                               << remote_endpoint_.address().to_string() << ")" << std::endl;
-                    if (on_handshake_failed_) {
-                        on_handshake_failed_(boost::asio::error::no_protocol_option, remote_endpoint_);
+                    HandshakeFailCallback fail_cb;
+                    {
+                        std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                        fail_cb = on_handshake_failed_;
+                    }
+                    if (fail_cb) {
+                        fail_cb(boost::asio::error::no_protocol_option, remote_endpoint_);
                     }
                     close();
                     return;
                 }
                 if (!ec) {
                     extract_peer_info();
-                    if (on_connected_) {
-                        on_connected_(peer_info_);
+                    ConnectedCallback conn_cb;
+                    {
+                        std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                        conn_cb = on_connected_;
+                    }
+                    if (conn_cb) {
+                        conn_cb(peer_info_);
                     }
                     do_read_header();
                 } else {
@@ -209,8 +219,13 @@ namespace paping::net {
                             << remote_endpoint_.address().to_string() << ":"
                             << remote_endpoint_.port() << " - Motivo: "
                             << ec.message() << std::endl;
-                    if (on_handshake_failed_) {
-                        on_handshake_failed_(ec, remote_endpoint_);
+                    HandshakeFailCallback fail_cb;
+                    {
+                        std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                        fail_cb = on_handshake_failed_;
+                    }
+                    if (fail_cb) {
+                        fail_cb(ec, remote_endpoint_);
                     }
                     close();
                 }
@@ -227,21 +242,36 @@ namespace paping::net {
                     // [US-23] Encriptacao TLS 1.3 obrigatoria tambem no lado cliente
                     std::cerr << "[mTLS Audit] Conexao abortada: servidor negociou protocolo diferente de TLS 1.3."
                               << std::endl;
-                    if (on_handshake_failed_) {
-                        on_handshake_failed_(boost::asio::error::no_protocol_option, remote_endpoint_);
+                    HandshakeFailCallback fail_cb;
+                    {
+                        std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                        fail_cb = on_handshake_failed_;
+                    }
+                    if (fail_cb) {
+                        fail_cb(boost::asio::error::no_protocol_option, remote_endpoint_);
                     }
                     close();
                     return;
                 }
                 if (!ec) {
                     extract_peer_info();
-                    if (on_connected_) {
-                        on_connected_(peer_info_);
+                    ConnectedCallback conn_cb;
+                    {
+                        std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                        conn_cb = on_connected_;
+                    }
+                    if (conn_cb) {
+                        conn_cb(peer_info_);
                     }
                     do_read_header();
                 } else {
-                    if (on_handshake_failed_) {
-                        on_handshake_failed_(ec, remote_endpoint_);
+                    HandshakeFailCallback fail_cb;
+                    {
+                        std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                        fail_cb = on_handshake_failed_;
+                    }
+                    if (fail_cb) {
+                        fail_cb(ec, remote_endpoint_);
                     }
                     close();
                 }
@@ -270,8 +300,13 @@ namespace paping::net {
 
                     if (payload_size == 0) {
                         // Frame vazio valido
-                        if (on_data_) {
-                            on_data_(std::vector<std::uint8_t>{});
+                        DataCallback data_cb;
+                        {
+                            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                            data_cb = on_data_;
+                        }
+                        if (data_cb) {
+                            data_cb(std::vector<std::uint8_t>{});
                         }
                         if (!is_closed_) {
                             do_read_header();
@@ -297,13 +332,19 @@ namespace paping::net {
             [this, self](const boost::system::error_code& ec, std::size_t /*bytes_transferred*/) {
                 if (is_closed_) return;
                 if (!ec) {
+                    ControlDataCallback control_cb;
+                    DataCallback data_cb;
+                    {
+                        std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                        control_cb = on_control_data_;
+                        data_cb = on_data_;
+                    }
                     bool consumed = false;
-                    if (on_control_data_) {
-                        auto control_cb = on_control_data_;
+                    if (control_cb) {
                         consumed = control_cb(read_buffer_);
                     }
-                    if (!consumed && on_data_) {
-                        on_data_(read_buffer_);
+                    if (!consumed && data_cb) {
+                        data_cb(read_buffer_);
                     }
                     if (!read_buffer_.empty()) {
                         // Higiene de RAM estrita: zera o buffer apos entrega
@@ -453,12 +494,17 @@ namespace paping::net {
                       << " - Motivo: " << ec.message()
                       << " (tratado sem crash fatal)." << std::endl;
 
-            if (on_control_interrupted_) {
-                auto ctrl_cb = on_control_interrupted_;
+            InterruptCallback ctrl_cb;
+            InterruptCallback int_cb;
+            {
+                std::lock_guard<std::mutex> lk(callbacks_mtx_);
+                ctrl_cb = on_control_interrupted_;
+                int_cb = on_interrupted_;
+            }
+            if (ctrl_cb) {
                 ctrl_cb(ec, ctx_str);
             }
-            if (on_interrupted_) {
-                auto int_cb = on_interrupted_;
+            if (int_cb) {
                 int_cb(ec, ctx_str);
             }
         }
@@ -498,11 +544,15 @@ namespace paping::net {
             read_buffer_.clear();
         }
 
-        on_control_data_ = nullptr;
-        on_control_interrupted_ = nullptr;
+        DisconnectCallback disc_cb;
+        {
+            std::lock_guard<std::mutex> lk(callbacks_mtx_);
+            on_control_data_ = nullptr;
+            on_control_interrupted_ = nullptr;
+            disc_cb = on_disconnected_;
+        }
 
-        if (on_disconnected_) {
-            auto disc_cb = on_disconnected_;
+        if (disc_cb) {
             disc_cb();
         }
     }

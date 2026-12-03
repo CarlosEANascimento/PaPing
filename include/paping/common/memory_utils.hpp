@@ -75,7 +75,24 @@ namespace paping::common {
         }
 
         void resize(std::size_t new_size) {
-            data_.resize(new_size, 0);
+            if (new_size == data_.size()) {
+                return;
+            }
+            if (new_size < data_.size()) {
+                secure_memzero(data_.data() + new_size, data_.size() - new_size);
+                data_.resize(new_size);
+                return;
+            }
+            if (new_size > data_.capacity()) {
+                std::vector<std::uint8_t> next(new_size, 0);
+                if (!data_.empty()) {
+                    std::memcpy(next.data(), data_.data(), data_.size());
+                    clean();
+                }
+                data_.swap(next);
+            } else {
+                data_.resize(new_size, 0);
+            }
         }
 
         void clean() noexcept {
