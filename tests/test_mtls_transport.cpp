@@ -8,6 +8,7 @@
 #include <iostream>
 
 #include <fstream>
+#include <sstream>
 #include <set>
 #include <atomic>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <openssl/ssl.h>
 #include <paping/common/memory_utils.hpp>
 #include <paping/common/alias_resolver.hpp>
+#include <paping/common/json_payload.hpp>
 #include <paping/net/file_transfer.hpp>
 #include <paping/net/tls_context_factory.hpp>
 #include <paping/net/tls_session.hpp>
@@ -2189,4 +2191,288 @@ TEST(AliasResolverTest, ResolvesAliasFromJsonFile) {
 
     fs::remove(temp_json);
 }
+
+// =============================================================================
+// [US-04] Entrada e Validacao Estruturada de Payloads em Formato JSON
+// =============================================================================
+
+TEST(JsonPayloadTest, ValidStructuredPayload_AndStandardEnvelopeMetadata) {
+    using namespace paping::common;
+
+    // 1. Payload generico simples (objeto JSON valido)
+    auto simple = parse_and_validate_json(R"(  { "action": "summarize", "tokens": 256 }  )");
+    ASSERT_TRUE(simple.valid) << simple.error_message;
+    EXPECT_EQ(simple.error_code, JsonValidationError::None);
+    EXPECT_EQ(simple.payload.document.at("action"), "summarize");
+    EXPECT_EQ(simple.payload.document.at("tokens"), 256);
+    EXPECT_EQ(simple.payload.depth, 2u);
+    EXPECT_EQ(simple.payload.node_count, 3u);
+    EXPECT_FALSE(simple.payload.canonical_json.empty());
+
+    // 2. Envelope estruturado completo de agentes IA
+    const std::string envelope = R"({
+        "agent_id": "planner-01",
+        "target_agent": "executor-02",
+        "type": "task",
+        "correlation_id": "req-9981",
+        "timestamp": "2026-12-03T19:40:00Z",
+        "priority": "high",
+        "payload": { "prompt": "Auditar logs da LAN", "steps": [1, 2, 3] },
+        "metadata": { "model": "local-llm", "temperature": 0.2 }
+    })";
+
+    auto full = parse_and_validate_json(envelope, JsonValidationOptions::strict_agent_envelope());
+    ASSERT_TRUE(full.valid) << full.error_message;
+    ASSERT_TRUE(full.payload.agent_id.has_value());
+    EXPECT_EQ(*full.payload.agent_id, "planner-01");
+    ASSERT_TRUE(full.payload.target_agent.has_value());
+    EXPECT_EQ(*full.payload.target_agent, "executor-02");
+    ASSERT_TRUE(full.payload.type.has_value());
+    EXPECT_EQ(*full.payload.type, "task");
+    ASSERT_TRUE(full.payload.correlation_id.has_value());
+    EXPECT_EQ(*full.payload.correlation_id, "req-9981");
+    EXPECT_GE(full.payload.depth, 4u);
+
+    // Higiene de RAM (US-23): clear_sensitive limpa dados da memoria
+    full.payload.clear_sensitive();
+    EXPECT_TRUE(full.payload.canonical_json.empty());
+    EXPECT_FALSE(full.payload.agent_id.has_value());
+    EXPECT_TRUE(full.payload.document.is_null());
+}
+
+TEST(JsonPayloadTest, RejectsMalformedEmptyNullByteAndNonObjectRoot) {
+    using namespace paping::common;
+
+    // Entrada vazia ou apenas espacos
+    auto r_empty = parse_and_validate_json("   \t\n  ");
+    EXPECT_FALSE(r_empty.valid);
+    EXPECT_EQ(r_empty.error_code, JsonValidationError::EmptyInput);
+
+    // JSON sintaticamente malformado / truncado
+    auto r_syntax = parse_and_validate_json(R"({"agent_id": "a1", "payload": [1, 2,)");
+    EXPECT_FALSE(r_syntax.valid);
+    EXPECT_EQ(r_syntax.error_code, JsonValidationError::SyntaxError);
+
+    // Lixo apos o objeto JSON
+    auto r_trailing = parse_and_validate_json(R"({"ok": true} lixo_extra)");
+    EXPECT_FALSE(r_trailing.valid);
+    EXPECT_EQ(r_trailing.error_code, JsonValidationError::SyntaxError);
+
+    // Byte nulo embutido
+    std::string with_nul = std::string(R"({"key": "va)") + '\0' + R"(l"})";
+    auto r_nul = parse_and_validate_json(with_nul);
+    EXPECT_FALSE(r_nul.valid);
+    EXPECT_EQ(r_nul.error_code, JsonValidationError::ContainsNullByte);
+
+    // Raiz nao-objeto (array, string, numero, booleano, null)
+    for (const char* non_obj : {"[1, 2, 3]", "\"texto\"", "42", "true", "null"}) {
+        auto r = parse_and_validate_json(non_obj);
+        EXPECT_FALSE(r.valid) << "Deveria rejeitar raiz nao-objeto: " << non_obj;
+        EXPECT_EQ(r.error_code, JsonValidationError::InvalidRootType);
+    }
+
+    // Objeto vazio rejeitado por padrao (mas aceito se politica permitir)
+    auto r_empty_obj = parse_and_validate_json("{}");
+    EXPECT_FALSE(r_empty_obj.valid);
+    EXPECT_EQ(r_empty_obj.error_code, JsonValidationError::EmptyObject);
+
+    auto allow_empty_opts = JsonValidationOptions::standard();
+    allow_empty_opts.allow_empty_object = true;
+    EXPECT_TRUE(parse_and_validate_json("{}", allow_empty_opts).valid);
+}
+
+TEST(JsonPayloadTest, EnforcesSecurityLimits_SizeDepthAndNodeCount) {
+    using namespace paping::common;
+
+    // 1. Limite de tamanho em bytes
+    JsonValidationOptions small_limit = JsonValidationOptions::standard();
+    small_limit.max_bytes = 32;
+    auto r_big = parse_and_validate_json(R"({"mensagem": "este payload ultrapassa trinta e dois bytes"})", small_limit);
+    EXPECT_FALSE(r_big.valid);
+    EXPECT_EQ(r_big.error_code, JsonValidationError::PayloadTooLarge);
+
+    // 2. Limite de profundidade (protecao anti-DoS antes do parser recursivo)
+    std::string deep;
+    for (int i = 0; i < 64; ++i) deep += R"({"a":)";
+    deep += "1";
+    for (int i = 0; i < 64; ++i) deep += "}";
+    auto r_deep = parse_and_validate_json(deep);
+    EXPECT_FALSE(r_deep.valid);
+    EXPECT_EQ(r_deep.error_code, JsonValidationError::MaxDepthExceeded);
+
+    // 3. Limite de nos/chaves
+    JsonValidationOptions node_limit = JsonValidationOptions::standard();
+    node_limit.max_nodes = 5;
+    auto r_nodes = parse_and_validate_json(R"({"a":1,"b":2,"c":3,"d":4,"e":5,"f":6})", node_limit);
+    EXPECT_FALSE(r_nodes.valid);
+    EXPECT_EQ(r_nodes.error_code, JsonValidationError::MaxNodesExceeded);
+}
+
+TEST(JsonPayloadTest, ValidatesStandardFieldsStrictEnvelopeAndCustomRules) {
+    using namespace paping::common;
+
+    // Tipos invalidos em campos padrao do envelope
+    EXPECT_EQ(parse_and_validate_json(R"({"agent_id": 123})").error_code, JsonValidationError::InvalidFieldType);
+    EXPECT_EQ(parse_and_validate_json(R"({"agent_id": "   "})").error_code, JsonValidationError::InvalidFieldValue);
+    EXPECT_EQ(parse_and_validate_json(R"({"priority": "urgente"})").error_code, JsonValidationError::InvalidFieldValue);
+    EXPECT_EQ(parse_and_validate_json(R"({"priority": 99})").error_code, JsonValidationError::InvalidFieldValue);
+    EXPECT_EQ(parse_and_validate_json(R"({"timestamp": -5})").error_code, JsonValidationError::InvalidFieldType);
+    EXPECT_EQ(parse_and_validate_json(R"({"payload": null})").error_code, JsonValidationError::InvalidFieldValue);
+    EXPECT_EQ(parse_and_validate_json(R"({"metadata": [1, 2]})").error_code, JsonValidationError::InvalidFieldType);
+    EXPECT_TRUE(parse_and_validate_json(R"({"priority": 5, "timestamp": 1733265600})").valid);
+
+    // Politica estrita exige agent_id, type e payload
+    auto strict_opts = JsonValidationOptions::strict_agent_envelope();
+    auto r_missing = parse_and_validate_json(R"({"agent_id": "ai-1", "type": "query"})", strict_opts);
+    EXPECT_FALSE(r_missing.valid);
+    EXPECT_EQ(r_missing.error_code, JsonValidationError::MissingRequiredField);
+
+    // Regras customizadas escalaveis (ex: schema de dominio especifico)
+    JsonValidationOptions custom_opts = JsonValidationOptions::standard();
+    custom_opts.field_rules = {
+        JsonFieldRule{"workflow", JsonValueType::NonEmptyString, true, 64},
+        JsonFieldRule{"retries",  JsonValueType::Integer,        true, 0},
+        JsonFieldRule{"dry_run",  JsonValueType::Boolean,        false, 0}
+    };
+    EXPECT_TRUE(parse_and_validate_json(R"({"workflow": "etl-lan", "retries": 3, "dry_run": false})", custom_opts).valid);
+    EXPECT_EQ(
+        parse_and_validate_json(R"({"workflow": "etl-lan", "retries": "tres"})", custom_opts).error_code,
+        JsonValidationError::InvalidFieldType
+    );
+    EXPECT_EQ(
+        parse_and_validate_json(R"({"workflow": "", "retries": 1})", custom_opts).error_code,
+        JsonValidationError::InvalidFieldValue
+    );
+}
+
+TEST(JsonPayloadTest, InputFromFileStreamAndUnifiedCliArgument) {
+    namespace fs = std::filesystem;
+    using namespace paping::common;
+
+    fs::path temp_file = fs::temp_directory_path() / "paping_test_us04_payload.json";
+    {
+        std::ofstream ofs(temp_file, std::ios::binary);
+        ofs << R"({"agent_id":"agent-file","type":"report","payload":{"ok":true}})";
+    }
+
+    // Entrada via arquivo (@arquivo.json)
+    auto from_file = parse_json_input_argument("@" + temp_file.string(), JsonValidationOptions::strict_agent_envelope());
+    ASSERT_TRUE(from_file.valid) << from_file.error_message;
+    EXPECT_EQ(*from_file.payload.agent_id, "agent-file");
+
+    // Arquivo inexistente
+    auto missing_file = load_and_validate_json_file(temp_file.parent_path() / "nao_existe_us04.json");
+    EXPECT_FALSE(missing_file.valid);
+    EXPECT_EQ(missing_file.error_code, JsonValidationError::FileReadError);
+
+    // Entrada via stream ("-" simulando STDIN/pipe)
+    std::istringstream iss(R"({"agent_id":"agent-stdin","type":"event","payload":[10,20]})");
+    auto from_stream = parse_json_input_argument("-", JsonValidationOptions::strict_agent_envelope(), &iss);
+    ASSERT_TRUE(from_stream.valid) << from_stream.error_message;
+    EXPECT_EQ(*from_stream.payload.agent_id, "agent-stdin");
+
+    // Stream excedendo o limite de bytes e interrompido com seguranca
+    JsonValidationOptions tiny = JsonValidationOptions::standard();
+    tiny.max_bytes = 24;
+    std::istringstream big_iss(R"({"data":"conteudo_muito_maior_que_o_limite_definido"})");
+    auto over_stream = read_and_validate_json_stream(big_iss, tiny);
+    EXPECT_FALSE(over_stream.valid);
+    EXPECT_EQ(over_stream.error_code, JsonValidationError::PayloadTooLarge);
+
+    fs::remove(temp_file);
+}
+
+TEST_F(MtlsTransportTest, Test_US04_StructuredJsonPayload_OverMtls_HappyAndSadPath) {
+    using namespace paping::common;
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    std::uint16_t port = server.local_port();
+
+    std::promise<std::string> server_received_agent;
+    auto fut_server_agent = server_received_agent.get_future();
+    std::atomic<bool> agent_set{false};
+
+    server.set_on_data_received([&](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        ASSERT_TRUE(is_json_payload_frame(data));
+        auto decoded = decode_and_validate_json_frame(data, JsonValidationOptions::strict_agent_envelope());
+        if (decoded.valid) {
+            if (!agent_set.exchange(true)) {
+                server_received_agent.set_value(*decoded.payload.agent_id);
+            }
+            auto ack = make_json_ack_frame(true, "Entregue", decoded.payload.correlation_id);
+            session->send(ack.data(), ack.size());
+            decoded.payload.clear_sensitive();
+        } else {
+            auto nack = make_json_ack_frame(false, decoded.error_message, std::nullopt, decoded.error_code);
+            session->send(nack.data(), nack.size());
+        }
+    });
+
+    // 1. Caminho Feliz: payload JSON validado enviado sobre mTLS e confirmado via ACK estruturado
+    auto valid_res = parse_and_validate_json(
+        R"({"agent_id":"ia-orchestrator","type":"command","correlation_id":"corr-42","payload":{"op":"sync"}})",
+        JsonValidationOptions::strict_agent_envelope()
+    );
+    ASSERT_TRUE(valid_res.valid) << valid_res.error_message;
+    auto valid_frame = encode_json_payload_frame(valid_res.payload);
+
+    std::promise<nlohmann::json> first_ack_promise;
+    auto first_ack_future = first_ack_promise.get_future();
+    std::promise<nlohmann::json> second_ack_promise;
+    auto second_ack_future = second_ack_promise.get_future();
+    std::atomic<int> reply_count{0};
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&](const paping::net::PeerInfo&) {
+        client.send(valid_frame.data(), valid_frame.size());
+    });
+    client.set_on_data_received([&](const std::vector<std::uint8_t>& data) {
+        auto ack = decode_and_validate_json_frame(data);
+        ASSERT_TRUE(ack.valid) << ack.error_message;
+        int n = ++reply_count;
+        if (n == 1) {
+            first_ack_promise.set_value(ack.payload.document);
+            // 2. Caminho Triste na rede: frame 0x08 contendo JSON corrompido e rejeitado sem derrubar o servidor
+            const std::string broken = "{json_quebrado";
+            std::vector<std::uint8_t> bad_frame(1 + broken.size());
+            bad_frame[0] = JSON_PAYLOAD_FRAME_TAG;
+            std::memcpy(bad_frame.data() + 1, broken.data(), broken.size());
+            client.send(bad_frame.data(), bad_frame.size());
+        } else if (n == 2) {
+            second_ack_promise.set_value(ack.payload.document);
+        }
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(fut_server_agent.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(fut_server_agent.get(), "ia-orchestrator");
+
+    ASSERT_EQ(first_ack_future.wait_for(3s), std::future_status::ready);
+    auto ack1 = first_ack_future.get();
+    EXPECT_EQ(ack1.at("status"), "ok");
+    EXPECT_EQ(ack1.at("correlation_id"), "corr-42");
+
+    ASSERT_EQ(second_ack_future.wait_for(3s), std::future_status::ready);
+    auto ack2 = second_ack_future.get();
+    EXPECT_EQ(ack2.at("status"), "error");
+    EXPECT_EQ(ack2.at("error_code"), "syntax_error");
+    EXPECT_TRUE(server.is_listening());
+
+    valid_res.payload.clear_sensitive();
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
+
 
