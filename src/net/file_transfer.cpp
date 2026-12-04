@@ -2,6 +2,7 @@
 #include <paping/common/memory_utils.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <iostream>
@@ -52,6 +53,21 @@ namespace paping::net {
         return bar;
     }
 
+    namespace {
+        constexpr std::array<std::uint32_t, 256> make_crc32_table() noexcept {
+            std::array<std::uint32_t, 256> table{};
+            for (std::uint32_t i = 0; i < 256; ++i) {
+                std::uint32_t c = i;
+                for (int bit = 0; bit < 8; ++bit) {
+                    c = ((c & 1U) != 0U) ? ((c >> 1U) ^ 0xEDB88320U) : (c >> 1U);
+                }
+                table[i] = c;
+            }
+            return table;
+        }
+        constexpr auto kCrc32Table = make_crc32_table();
+    } // namespace
+
     std::uint32_t compute_chunk_checksum(const std::uint8_t* data, std::size_t length) noexcept {
         if (data == nullptr || length == 0) {
             return 0;
@@ -59,14 +75,7 @@ namespace paping::net {
 
         std::uint32_t crc = 0xFFFFFFFFU;
         for (std::size_t i = 0; i < length; ++i) {
-            crc ^= static_cast<std::uint32_t>(data[i]);
-            for (int bit = 0; bit < 8; ++bit) {
-                if ((crc & 1U) != 0U) {
-                    crc = (crc >> 1U) ^ 0xEDB88320U;
-                } else {
-                    crc >>= 1U;
-                }
-            }
+            crc = kCrc32Table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8U);
         }
         return ~crc;
     }

@@ -28,6 +28,7 @@ namespace paping::common {
         SendJson,
         ValidateJson,
         Tunnel,
+        Pipe,
         Broadcast,
         AuditTls
     };
@@ -44,6 +45,7 @@ namespace paping::common {
         bool lightweight{false};  // --lightweight / --low-power (perfil SSL leve)
         bool headless_flag{false};
         std::filesystem::path certs_dir;
+        std::filesystem::path storage_dir; // --storage <dir> (US-10: diretorio de armazenamento do NAS headless)
 
         // Parametros de conexao/servidor
         std::string target;       // Host ou alias (--to, --client, --ping)

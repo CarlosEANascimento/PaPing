@@ -2551,7 +2551,7 @@ TEST(US04_CliArgparseTest, Test_US04_CliArgparse_And_SilentMode) {
         EXPECT_TRUE(opts.has_data);
     }
 
-    // 3. --tunnel (US-20) com --silent
+    // 3. --tunnel (US-20), --pipe (US-21) e --headless --storage (US-10)
     {
         auto opts = parse_cli_args({"--tunnel", "--to", "127.0.0.1", "--port", "8443", "--silent"});
         EXPECT_TRUE(opts.valid) << opts.error_message;
@@ -2559,6 +2559,16 @@ TEST(US04_CliArgparseTest, Test_US04_CliArgparse_And_SilentMode) {
         EXPECT_EQ(opts.target, "127.0.0.1");
         EXPECT_EQ(opts.port, 8443);
         EXPECT_TRUE(opts.silent);
+
+        auto pipe_opts = parse_cli_args({"--to", "painel", "--pipe", "--port", "8443"});
+        EXPECT_TRUE(pipe_opts.valid) << pipe_opts.error_message;
+        EXPECT_EQ(pipe_opts.mode, CliMode::Pipe);
+        EXPECT_EQ(pipe_opts.target, "painel");
+
+        auto nas_opts = parse_cli_args({"--headless", "8443", "--storage", "/mnt/nas/backups"});
+        EXPECT_TRUE(nas_opts.valid) << nas_opts.error_message;
+        EXPECT_EQ(nas_opts.mode, CliMode::Headless);
+        EXPECT_EQ(nas_opts.storage_dir, std::filesystem::path("/mnt/nas/backups"));
     }
 
     // 4. Erros de CLI retornam ExitCode > 0 (CliOrValidationError = 2) e preservam --silent
@@ -2638,20 +2648,28 @@ TEST_F(MtlsTransportTest, Test_US20_PersistentTunnel_ZeroExtraHandshakesAndKeepA
     ASSERT_TRUE(connected_future.get());
     ASSERT_TRUE(client.session()->is_keepalive_enabled());
 
-    // Envia 10 payloads seguidos pelo mesmo tunel mTLS persistente (zero novos handshakes!)
+    // Envia loop continuo de comandos direcionais ("Frente", "Tras", "Esquerda") + JSON no mesmo tunel (< 50ms)
+    const std::vector<std::string> robot_cmds = {"Frente", "Tras", "Esquerda", "Frente", "Direita"};
     constexpr int kTotalPayloads = 10;
     for (int i = 0; i < kTotalPayloads; ++i) {
+        const std::string& cmd = robot_cmds[static_cast<std::size_t>(i) % robot_cmds.size()];
         auto parsed = paping::common::parse_and_validate_json(
-            "{\"agent_id\":\"tunnel-agent\",\"type\":\"event\",\"correlation_id\":\"seq-" +
-            std::to_string(i) + "\",\"payload\":" + std::to_string(i) + "}");
+            "{\"agent_id\":\"robot-ctrl\",\"type\":\"direction\",\"correlation_id\":\"seq-" +
+            std::to_string(i) + "\",\"payload\":\"" + cmd + "\"}");
         ASSERT_TRUE(parsed.valid);
         auto frame = paping::common::encode_json_payload_frame(parsed.payload);
-        client.send(frame.data(), frame.size());
-    }
 
-    {
-        std::unique_lock<std::mutex> lk(ack_mtx);
-        ASSERT_TRUE(ack_cv.wait_for(lk, 5s, [&]() { return acks_received == kTotalPayloads; }));
+        auto t0 = std::chrono::steady_clock::now();
+        int expected_acks = i + 1;
+        client.send(frame.data(), frame.size());
+        {
+            std::unique_lock<std::mutex> lk(ack_mtx);
+            ASSERT_TRUE(ack_cv.wait_for(lk, 5s, [&]() { return acks_received >= expected_acks; }));
+        }
+        auto rtt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        EXPECT_LT(rtt_ms, 50) << "Latencia do comando #" << i << " excedeu 50ms: " << rtt_ms << "ms";
     }
 
     // Prova que apenas 1 conexao/handshake ocorreu para todos os 10 envios e Keep-Alive esta ativo

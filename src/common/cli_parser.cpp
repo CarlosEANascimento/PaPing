@@ -56,6 +56,7 @@ namespace paping::common {
                 case CliMode::SendJson:     return "--send";
                 case CliMode::ValidateJson: return "--validate-json";
                 case CliMode::Tunnel:       return "--tunnel";
+                case CliMode::Pipe:         return "--pipe";
                 case CliMode::Broadcast:    return "--broadcast";
                 case CliMode::AuditTls:     return "--audit-tls";
             }
@@ -68,7 +69,7 @@ namespace paping::common {
         oss << "Uso:\n"
             << "  paping --server [porta] [max_users]\n"
             << "                                               Inicia o servidor mTLS interativo\n"
-            << "  paping --headless [porta] [max_users]\n"
+            << "  paping --headless [porta] [max_users] [--storage <dir>]\n"
             << "                                               Inicia o servidor NAS sem interface/std::cin (US-10)\n"
             << "  paping --daemon [--port N] [--lightweight]\n"
             << "                                               Inicia o servidor headless leve (systemd/ARM, US-13)\n"
@@ -76,6 +77,8 @@ namespace paping::common {
             << "                                               Envia trigger PING mTLS e valida PONG (US-13)\n"
             << "  paping --send --to <host|alias> --data <json|@arq|-> [--port N] [--silent] [--strict-json]\n"
             << "                                               Valida e envia payload JSON estruturado via mTLS (US-04/US-21)\n"
+            << "  paping --to <host|alias> --pipe [--port N] [--silent]\n"
+            << "                                               Envia texto/relatorio da STDIN (pipe) via mTLS com Exit Code (US-21)\n"
             << "  paping --tunnel --to <host|alias> [--port N] [--silent] [--strict-json]\n"
             << "                                               Modo tunel persistente Keep-Alive TCP lendo STDIN sem re-handshake (US-20/US-21)\n"
             << "  paping --validate-json <json|@arq|-> [--strict-json] [--silent]\n"
@@ -163,6 +166,13 @@ namespace paping::common {
                 opts.certs_dir = args[++i];
                 continue;
             }
+            if (arg == "--storage") {
+                if (i + 1 >= args.size()) {
+                    return make_cli_error(opts, "Valor ausente para --storage.");
+                }
+                opts.storage_dir = args[++i];
+                continue;
+            }
             if (arg == "--port" || arg == "-p") {
                 if (i + 1 >= args.size()) {
                     return make_cli_error(opts, "Valor ausente para --port.");
@@ -214,6 +224,12 @@ namespace paping::common {
             if (arg == "--tunnel") {
                 if (!set_mode(CliMode::Tunnel)) {
                     return make_cli_error(opts, std::string("Modos conflitantes: ") + mode_flag_name(opts.mode) + " e --tunnel.");
+                }
+                continue;
+            }
+            if (arg == "--pipe") {
+                if (!set_mode(CliMode::Pipe)) {
+                    return make_cli_error(opts, std::string("Modos conflitantes: ") + mode_flag_name(opts.mode) + " e --pipe.");
                 }
                 continue;
             }
@@ -303,6 +319,23 @@ namespace paping::common {
                 }
                 if (opts.target.empty()) {
                     return make_cli_error(opts, "Uso: paping --tunnel --to <host|alias> [--port N] [--silent] [--strict-json]");
+                }
+                break;
+            }
+            case CliMode::Pipe: {
+                if (opts.target.empty() && !positionals.empty()) {
+                    opts.target = positionals[0];
+                    if (positionals.size() > 1 && !opts.port_explicit) {
+                        std::uint16_t p = 0;
+                        if (!parse_port_value(positionals[1], p)) {
+                            return make_cli_error(opts, "Porta invalida em --pipe: " + positionals[1]);
+                        }
+                        opts.port = p;
+                        opts.port_explicit = true;
+                    }
+                }
+                if (opts.target.empty()) {
+                    return make_cli_error(opts, "Uso: cat relatorio.txt | paping --to <host|alias> --pipe [--port N] [--silent]");
                 }
                 break;
             }
