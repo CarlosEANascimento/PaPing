@@ -36,7 +36,9 @@ endif()
 
 # paping_net - núcleo do mTLS
 add_library(paping_net STATIC
+    src/common/cli_parser.cpp
     src/common/json_payload.cpp
+    src/common/stdin_reader.cpp
     src/net/tls_context_factory.cpp
     src/net/tls_session.cpp
     src/net/tls_server.cpp

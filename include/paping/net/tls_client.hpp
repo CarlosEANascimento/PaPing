@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <functional>
@@ -28,6 +29,10 @@ namespace paping::net {
         void send(const std::string& message);
 
         [[nodiscard]] bool is_connected() const { return is_connected_; }
+        [[nodiscard]] bool was_last_session_resumed() const noexcept { return last_session_resumed_; }
+        [[nodiscard]] bool has_cached_session() const noexcept;
+        void clear_cached_session() noexcept;
+        void on_new_tls_session_ticket(SSL_SESSION* tls_session) noexcept;
         [[nodiscard]] std::shared_ptr<TlsSession> session() const { return session_; }
 
         void set_on_connected(ConnectedHandler cb) { on_connected_ = std::move(cb); }
@@ -45,6 +50,10 @@ namespace paping::net {
         std::unique_ptr<boost::asio::ip::tcp::socket> connecting_socket_;
 
         std::shared_ptr<TlsSession> session_;
+        mutable std::mutex session_cache_mtx_;
+        SSL_SESSION* cached_session_{nullptr}; // [US-20] Sessao TLS 1.3 salva para resumption sem re-negociacao completa
+        std::string last_endpoint_key_;
+        bool last_session_resumed_{false};
         bool is_connected_{false};
 
         ConnectedHandler on_connected_;

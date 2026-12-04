@@ -70,6 +70,13 @@ namespace paping::net {
         setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
         setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
         setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#elif defined(__APPLE__)
+        int idle = 60;      // TCP_KEEPALIVE no macOS: 60s de inatividade antes do 1o probe
+        int interval = 10;  // TCP_KEEPINTVL: 10s entre probes
+        int count = 5;      // TCP_KEEPCNT: 5 falhas consecutivas
+        setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+        setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+        setsockopt(native_sock, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 #endif
     }
 
@@ -174,7 +181,39 @@ namespace paping::net {
             const SSL_CIPHER* cipher = SSL_get_current_cipher(ssl);
             const char* cipher_name = cipher ? SSL_CIPHER_get_name(cipher) : nullptr;
             peer_info_.cipher_suite = cipher_name ? cipher_name : "";
+            peer_info_.session_resumed = (SSL_session_reused(ssl) == 1);
         }
+    }
+
+    bool TlsSession::is_keepalive_enabled() const noexcept {
+        boost::system::error_code ec;
+        boost::asio::socket_base::keep_alive opt(false);
+        const_cast<SocketType&>(stream_).lowest_layer().get_option(opt, ec);
+        return !ec && opt.value();
+    }
+
+    bool TlsSession::was_session_resumed() const noexcept {
+        SSL* ssl = const_cast<SocketType&>(stream_).native_handle();
+        return ssl != nullptr && SSL_session_reused(ssl) == 1;
+    }
+
+    bool TlsSession::apply_resumable_session(SSL_SESSION* tls_session) noexcept {
+        if (tls_session == nullptr) {
+            return false;
+        }
+        SSL* ssl = stream_.native_handle();
+        if (ssl == nullptr) {
+            return false;
+        }
+        return SSL_set_session(ssl, tls_session) == 1;
+    }
+
+    SSL_SESSION* TlsSession::export_resumable_session() const noexcept {
+        SSL* ssl = const_cast<SocketType&>(stream_).native_handle();
+        if (ssl == nullptr) {
+            return nullptr;
+        }
+        return SSL_get1_session(ssl);
     }
 
     bool TlsSession::is_negotiated_tls13() const {

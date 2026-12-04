@@ -10,7 +10,9 @@
 #include <sstream>
 #include <boost/asio/signal_set.hpp>
 #include <paping/common/alias_resolver.hpp>
+#include <paping/common/cli_parser.hpp>
 #include <paping/common/json_payload.hpp>
+#include <paping/common/stdin_reader.hpp>
 #include <paping/net/file_transfer.hpp>
 #include <paping/net/tls_client.hpp>
 #include <paping/net/tls_context_factory.hpp>
@@ -1683,7 +1685,7 @@ static int run_json_send(const std::string &raw_target,
             std::cout << "[OK] Payload JSON entregue a " << host << ":" << port
                       << " - " << result.second << std::endl;
         }
-        return 0;
+        return paping::common::to_exit_status(paping::common::ExitCode::Success);
     }
 
     if (!silent)
@@ -1691,103 +1693,306 @@ static int run_json_send(const std::string &raw_target,
         std::cerr << "[ERRO] Falha no envio JSON para " << host << ":" << port
                   << " - " << result.second << std::endl;
     }
-    return 1;
+    return paping::common::to_exit_status(paping::common::ExitCode::NetworkOrTlsError);
 }
 
-// === MAIN — Menu interativo ===
-int main(int argc, char *argv[])
+// === [US-20 / US-21] MODO TUNEL PERSISTENTE (Keep-Alive TCP + zero re-handshake via STDIN) ===
+static int run_persistent_tunnel(const std::string &raw_target,
+                                 std::uint16_t port,
+                                 const std::filesystem::path &certs_dir,
+                                 bool silent,
+                                 bool strict_schema,
+                                 bool lightweight)
 {
-    enable_ansi_support();
+    using paping::common::ExitCode;
+    using paping::common::to_exit_status;
 
-    // Parse previo de flags opcionais globais (--certs <dir>, --lightweight, --port <porta>, --silent, --strict-json)
-    std::filesystem::path custom_certs_dir;
-    bool lightweight_flag = false;
-    bool silent_flag = false;
-    bool strict_json_flag = false;
-    bool invalid_port_flag = false;
-    std::uint16_t flag_port = 8443;
-    for (int i = 1; i < argc; ++i)
+    if (!std::filesystem::exists(certs_dir / "ca.crt"))
     {
-        std::string arg = argv[i];
-        if (arg == "--lightweight" || arg == "--low-power")
+        if (!silent)
         {
-            lightweight_flag = true;
+            std::cerr << "[ERRO] Certificados mTLS nao encontrados em " << certs_dir << std::endl;
         }
-        else if (arg == "--silent")
+        return to_exit_status(ExitCode::NetworkOrTlsError);
+    }
+
+    std::string host = paping::common::resolve_alias_or_ip(raw_target, "aliases.json", silent);
+    if (host.empty())
+    {
+        if (!silent)
         {
-            silent_flag = true;
+            std::cerr << "[ERRO] Endereco alvo invalido ou vazio." << std::endl;
         }
-        else if (arg == "--strict-json")
+        return to_exit_status(ExitCode::CliOrValidationError);
+    }
+
+    auto options = strict_schema
+        ? paping::common::JsonValidationOptions::strict_agent_envelope()
+        : paping::common::JsonValidationOptions::standard();
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig client_cfg{
+        certs_dir / "ca.crt",
+        certs_dir / "client.crt",
+        certs_dir / "client.key",
+        std::nullopt,
+        lightweight};
+
+    auto ssl_ctx = paping::net::TlsContextFactory::create_client_context(client_cfg);
+    auto audit = paping::net::TlsContextFactory::audit_context(ssl_ctx);
+    if (!audit.tls13_only)
+    {
+        if (!silent)
         {
-            strict_json_flag = true;
+            std::cerr << "[ERRO] Auditoria TLS 1.3 reprovada: " << audit.summary() << std::endl;
         }
-        else if (arg == "--certs" && i + 1 < argc)
-        {
-            custom_certs_dir = argv[++i];
+        return to_exit_status(ExitCode::SecurityAuditError);
+    }
+
+    paping::net::TlsClient client(io_ctx, ssl_ctx);
+    std::promise<bool> conn_promise;
+    auto conn_future = conn_promise.get_future();
+    std::atomic<bool> conn_resolved{false};
+    std::atomic<bool> tunnel_alive{true};
+
+    std::mutex ack_mtx;
+    std::condition_variable ack_cv;
+    bool ack_ready{false};
+    bool ack_ok{false};
+    std::string ack_detail;
+
+    client.set_on_connected([&](const paping::net::PeerInfo &peer)
+                            {
+        if (!conn_resolved.exchange(true)) {
+            conn_promise.set_value(true);
         }
-        else if (arg == "--port")
+        if (!silent) {
+            bool ka = client.session() && client.session()->is_keepalive_enabled();
+            std::cout << "[Tunel US-20] Conectado a " << host << ":" << port
+                      << " (" << describe_tls_channel(peer)
+                      << ", KeepAlive=" << (ka ? "ON" : "OFF")
+                      << "). Aguardando payloads via STDIN..." << std::endl;
+        } });
+
+    client.set_on_data_received([&](const std::vector<std::uint8_t> &data)
+                                {
+        bool ok = false;
+        std::string detail;
+        if (paping::common::is_json_payload_frame(data))
         {
-            if (i + 1 >= argc)
+            auto ack_res = paping::common::decode_and_validate_json_frame(data);
+            if (ack_res.valid && ack_res.payload.document.contains("status") &&
+                ack_res.payload.document.at("status").is_string())
             {
-                invalid_port_flag = true;
-                continue;
+                ok = (ack_res.payload.document.at("status").get<std::string>() == "ok");
+                detail = ack_res.payload.document.value("detail", ack_res.payload.canonical_json);
+                ack_res.payload.clear_sensitive();
             }
-            try
+            else
             {
-                std::string port_arg = argv[++i];
-                std::size_t pos = 0;
-                int pv = std::stoi(port_arg, &pos);
-                if (pos == port_arg.size() && pv > 0 && pv <= 65535)
-                {
-                    flag_port = static_cast<std::uint16_t>(pv);
-                }
-                else
-                {
-                    invalid_port_flag = true;
-                }
+                detail = "Resposta JSON de confirmacao invalida.";
             }
-            catch (...)
+        }
+        else
+        {
+            ok = true;
+            detail.assign(data.begin(), data.end());
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(ack_mtx);
+            ack_ok = ok;
+            ack_detail = std::move(detail);
+            ack_ready = true;
+        }
+        ack_cv.notify_all(); });
+
+    client.set_on_handshake_failed([&](const boost::system::error_code &ec, const boost::asio::ip::tcp::endpoint &)
+                                   {
+        if (!conn_resolved.exchange(true)) {
+            conn_promise.set_value(false);
+        }
+        tunnel_alive.store(false);
+        if (!silent) {
+            std::cerr << "[Tunel ERRO] Falha no handshake mTLS: " << ec.message() << std::endl;
+        }
+        ack_cv.notify_all(); });
+
+    client.set_on_interrupted([&](const boost::system::error_code &ec, const std::string &ctx)
+                              {
+        tunnel_alive.store(false);
+        if (!silent) {
+            std::cerr << "[Tunel US-16] Interrupcao de rede (" << ctx << "): " << ec.message() << std::endl;
+        }
+        ack_cv.notify_all(); });
+
+    client.set_on_disconnected([&]()
+                               {
+        if (!conn_resolved.exchange(true)) {
+            conn_promise.set_value(false);
+        }
+        tunnel_alive.store(false);
+        ack_cv.notify_all(); });
+
+    client.async_connect(host, port, std::chrono::milliseconds(5000));
+    std::thread io_thread([&io_ctx]()
+                          { io_ctx.run(); });
+
+    bool connected = false;
+    if (conn_future.wait_for(std::chrono::seconds(6)) == std::future_status::ready)
+    {
+        connected = conn_future.get();
+    }
+
+    if (!connected)
+    {
+        client.disconnect();
+        io_ctx.stop();
+        if (io_thread.joinable())
+        {
+            io_thread.join();
+        }
+        return to_exit_status(ExitCode::NetworkOrTlsError);
+    }
+
+    // Loop persistente: le cada linha de STDIN (US-21) e envia pelo mesmo tunel mTLS (US-20)
+    // sem reabrir conexao nem refazer handshake apos a 1a conexao!
+    std::size_t messages_sent = 0;
+    ExitCode final_code = ExitCode::Success;
+    std::string line;
+    std::string stdin_err;
+
+    while (tunnel_alive.load() &&
+           paping::common::read_stdin_line(std::cin, line, paping::common::DEFAULT_STDIN_MAX_BYTES, stdin_err))
+    {
+        if (line.empty())
+        {
+            continue;
+        }
+        if (line == "/sair")
+        {
+            break;
+        }
+
+        auto validation = paping::common::parse_and_validate_json(line, options);
+        if (!validation.valid)
+        {
+            if (!silent)
             {
-                invalid_port_flag = true;
+                std::cerr << "[ERRO JSON] (" << paping::common::json_validation_error_name(validation.error_code)
+                          << ") " << validation.error_message << std::endl;
+            }
+            final_code = ExitCode::CliOrValidationError;
+            continue;
+        }
+
+        auto wire_frame = paping::common::encode_json_payload_frame(validation.payload);
+        {
+            std::lock_guard<std::mutex> lk(ack_mtx);
+            ack_ready = false;
+            ack_ok = false;
+            ack_detail.clear();
+        }
+
+        client.send(wire_frame.data(), wire_frame.size());
+        paping::common::secure_memzero(wire_frame.data(), wire_frame.size());
+        validation.payload.clear_sensitive();
+
+        std::unique_lock<std::mutex> lk(ack_mtx);
+        bool got_ack = ack_cv.wait_for(lk, std::chrono::seconds(5), [&]()
+                                       { return ack_ready || !tunnel_alive.load(); });
+        if (!got_ack || !ack_ready)
+        {
+            if (!silent)
+            {
+                std::cerr << "[Tunel ERRO] Conexao perdida ou timeout aguardando ACK." << std::endl;
+            }
+            final_code = ExitCode::NetworkOrTlsError;
+            break;
+        }
+        if (!ack_ok)
+        {
+            if (!silent)
+            {
+                std::cerr << "[Tunel ERRO] Servidor rejeitou payload: " << ack_detail << std::endl;
+            }
+            final_code = ExitCode::CliOrValidationError;
+        }
+        else
+        {
+            ++messages_sent;
+            if (!silent)
+            {
+                std::cout << "[Tunel OK #" << messages_sent << "] " << ack_detail << std::endl;
             }
         }
     }
 
-    if (!silent_flag)
+    if (!stdin_err.empty())
+    {
+        if (!silent)
+        {
+            std::cerr << "[ERRO STDIN] " << stdin_err << std::endl;
+        }
+        final_code = ExitCode::StdinIoError;
+    }
+
+    client.disconnect();
+    io_ctx.stop();
+    if (io_thread.joinable())
+    {
+        io_thread.join();
+    }
+
+    return to_exit_status(final_code);
+}
+
+// === MAIN — Argparse CLI (US-04) + Menu interativo ===
+int main(int argc, char *argv[])
+{
+    enable_ansi_support();
+
+    using paping::common::CliMode;
+    using paping::common::ExitCode;
+    using paping::common::to_exit_status;
+
+    const auto opts = paping::common::parse_cli_args(argc, argv);
+
+    if (!opts.silent)
     {
         std::cout << "========================================" << std::endl;
         std::cout << "   PaPing v0.1.0 - Comunicacao mTLS LAN " << std::endl;
         std::cout << "========================================" << std::endl;
     }
 
-    // [US-04] Validacao estruturada offline de payload JSON (nao exige certificados nem rede)
-    if (argc >= 2 && std::string(argv[1]) == "--validate-json")
+    if (!opts.valid)
     {
-        std::string input_arg;
-        for (int i = 2; i < argc; ++i)
+        if (!opts.silent)
         {
-            std::string arg = argv[i];
-            if (arg == "--silent" || arg == "--strict-json" || arg == "--lightweight" || arg == "--low-power")
-            {
-                continue;
-            }
-            if ((arg == "--data" || arg == "--data-file") && i + 1 < argc)
-            {
-                input_arg = (arg == "--data-file") ? ("@" + std::string(argv[++i])) : std::string(argv[++i]);
-                continue;
-            }
-            if (input_arg.empty())
-            {
-                input_arg = arg;
-            }
+            std::cerr << "[ERRO] " << opts.error_message << std::endl;
         }
-        auto options = strict_json_flag
+        return to_exit_status(opts.exit_code);
+    }
+
+    if (opts.mode == CliMode::Help)
+    {
+        if (!opts.silent)
+        {
+            std::cout << paping::common::cli_usage_text();
+        }
+        return to_exit_status(ExitCode::Success);
+    }
+
+    // [US-04 / US-21] Validacao estruturada offline de payload JSON (nao exige certificados nem rede)
+    if (opts.mode == CliMode::ValidateJson)
+    {
+        auto json_opts = opts.strict_json
             ? paping::common::JsonValidationOptions::strict_agent_envelope()
             : paping::common::JsonValidationOptions::standard();
-        auto res = paping::common::parse_json_input_argument(input_arg, options, &std::cin);
+        auto res = paping::common::parse_json_input_argument(opts.data_arg, json_opts, &std::cin);
         if (res.valid)
         {
-            if (!silent_flag)
+            if (!opts.silent)
             {
                 std::cout << "[JSON OK] Valido (nos: " << res.payload.node_count
                           << ", profundidade: " << res.payload.depth
@@ -1795,205 +2000,52 @@ int main(int argc, char *argv[])
                 std::cout << res.payload.canonical_json << std::endl;
             }
             res.payload.clear_sensitive();
-            return 0;
+            return to_exit_status(ExitCode::Success);
         }
-        if (!silent_flag)
+        if (!opts.silent)
         {
             std::cerr << "[ERRO JSON] (" << paping::common::json_validation_error_name(res.error_code)
                       << ") " << res.error_message << std::endl;
         }
-        return 2;
+        return to_exit_status(ExitCode::CliOrValidationError);
     }
 
     // Localiza certificados mTLS
-    auto certs_dir = custom_certs_dir.empty() ? find_certs_dir() : custom_certs_dir;
+    auto certs_dir = opts.certs_dir.empty() ? find_certs_dir() : opts.certs_dir;
     if (!std::filesystem::exists(certs_dir / "ca.crt"))
     {
-        if (!silent_flag)
+        if (!opts.silent)
         {
             std::cerr << "[AVISO] Certificados nao encontrados em " << certs_dir
                       << ". Execute 'python3 scripts/generate_test_certs.py'"
                       << " primeiro." << std::endl;
         }
-        return 1;
+        return to_exit_status(ExitCode::NetworkOrTlsError);
     }
 
     try
     {
-        // === Modo com argumentos de linha de comando ===
-        if (argc >= 2)
+        switch (opts.mode)
         {
-            std::string mode = argv[1];
-            if (mode == "--help" || mode == "-h")
-            {
-                std::cout << "Uso:" << std::endl;
-                std::cout << "  paping --server [porta] [max_users]"
-                          << "          Inicia o servidor mTLS interativo" << std::endl;
-                std::cout << "  paping --headless [porta] [max_users]"
-                          << "        Inicia o servidor NAS sem interface/std::cin (US-10)" << std::endl;
-                std::cout << "  paping --daemon [--port N] [--lightweight]"
-                          << "   Inicia o servidor headless leve (systemd/ARM, US-13)" << std::endl;
-                std::cout << "  paping --ping <host> [porta] [--lightweight]"
-                          << " Envia trigger PING mTLS e valida PONG (US-13)" << std::endl;
-                std::cout << "  paping --send --to <host|alias> --data <json|@arq|-> [--port N] [--silent] [--strict-json]"
-                          << std::endl
-                          << "                                               Valida e envia payload JSON estruturado via mTLS (US-04)" << std::endl;
-                std::cout << "  paping --validate-json <json|@arq|-> [--strict-json] [--silent]"
-                          << std::endl
-                          << "                                               Valida payload JSON offline sem abrir rede (US-04)" << std::endl;
-                std::cout << "  paping --client <host|alias> [porta]"
-                          << "         Conecta ao servidor (suporta aliases.json, US-03)" << std::endl;
-                std::cout << "  paping --broadcast"
-                          << "                           Dispara mensagens em lote (suporta aliases, US-03)" << std::endl;
-                std::cout << "  paping --audit-tls"
-                          << "                           Audita o nivel de encriptacao (TLS 1.3 obrigatorio)" << std::endl;
-                std::cout << "  paping"
-                          << "                                     Menu interativo"
-                          << std::endl;
-                return 0;
-            }
-
-            // [US-04] Envio automatizado de payload JSON estruturado (--send --to <host> --data "{json}")
-            bool is_send_mode = (mode == "--send");
-            if (!is_send_mode)
-            {
-                for (int i = 1; i < argc; ++i)
-                {
-                    if (std::string(argv[i]) == "--send")
-                    {
-                        is_send_mode = true;
-                        break;
-                    }
-                }
-            }
-            if (is_send_mode)
-            {
-                if (invalid_port_flag)
-                {
-                    if (!silent_flag)
-                    {
-                        std::cerr << "[ERRO] Parametro --port invalido." << std::endl;
-                    }
-                    return 2;
-                }
-
-                std::string target;
-                std::string data_arg;
-                bool has_data = false;
-
-                for (int i = 1; i < argc; ++i)
-                {
-                    std::string arg = argv[i];
-                    if (arg == "--send")
-                    {
-                        continue;
-                    }
-                    if (arg == "--to")
-                    {
-                        if (i + 1 >= argc)
-                        {
-                            if (!silent_flag)
-                                std::cerr << "[ERRO] Valor ausente para --to." << std::endl;
-                            return 2;
-                        }
-                        target = argv[++i];
-                    }
-                    else if (arg == "--data")
-                    {
-                        if (i + 1 >= argc)
-                        {
-                            if (!silent_flag)
-                                std::cerr << "[ERRO] Valor ausente para --data." << std::endl;
-                            return 2;
-                        }
-                        data_arg = argv[++i];
-                        has_data = true;
-                    }
-                    else if (arg == "--data-file")
-                    {
-                        if (i + 1 >= argc)
-                        {
-                            if (!silent_flag)
-                                std::cerr << "[ERRO] Valor ausente para --data-file." << std::endl;
-                            return 2;
-                        }
-                        data_arg = "@" + std::string(argv[++i]);
-                        has_data = true;
-                    }
-                    else if (arg == "--port" || arg == "--certs")
-                    {
-                        ++i; // Ja processados na varredura global
-                    }
-                    else if (arg == "--silent" || arg == "--strict-json" ||
-                             arg == "--lightweight" || arg == "--low-power")
-                    {
-                        continue;
-                    }
-                    else
-                    {
-                        if (!silent_flag)
-                        {
-                            std::cerr << "[ERRO] Parametro desconhecido ou malformado em --send: " << arg << std::endl;
-                        }
-                        return 2;
-                    }
-                }
-
-                if (target.empty() || !has_data)
-                {
-                    if (!silent_flag)
-                    {
-                        std::cerr << "[ERRO] Uso: paping --send --to <host|alias> --data '<json>' [--port N] [--silent] [--strict-json]"
-                                  << std::endl;
-                    }
-                    return 2;
-                }
-
+            case CliMode::SendJson:
                 return run_json_send(
-                    target, flag_port, data_arg, certs_dir,
-                    silent_flag, strict_json_flag, lightweight_flag);
-            }
+                    opts.target, opts.port, opts.data_arg, certs_dir,
+                    opts.silent, opts.strict_json, opts.lightweight);
 
-            // [US-13] Daemon leve para servico systemd / Raspberry Pi ARM (PING -> PONG + SSL leve)
-            if (mode == "--daemon")
-            {
-                std::uint16_t port = flag_port;
-                if (argc >= 3 && argv[2][0] != '-')
-                {
-                    try
-                    {
-                        int pv = std::stoi(argv[2]);
-                        if (pv > 0 && pv <= 65535) port = static_cast<std::uint16_t>(pv);
-                    }
-                    catch (...) {}
-                }
-                return run_daemon(port, certs_dir, lightweight_flag || paping::net::TlsContextFactory::is_arm_hardware());
-            }
+            case CliMode::Tunnel:
+                return run_persistent_tunnel(
+                    opts.target, opts.port, certs_dir,
+                    opts.silent, opts.strict_json, opts.lightweight);
 
-            // [US-13 / US-15] Envia trigger PING mTLS ao daemon e exibe PONG, cipher e buffers
-            if (mode == "--ping")
-            {
-                if (argc < 3)
-                {
-                    std::cerr << "[ERRO] Host obrigatorio. Ex: paping --ping 127.0.0.1 8443 --lightweight"
-                              << std::endl;
-                    return 1;
-                }
-                std::string host = argv[2];
-                std::uint16_t port = flag_port;
-                if (argc >= 4 && argv[3][0] != '-')
-                {
-                    int pv = std::stoi(argv[3]);
-                    if (pv > 0 && pv <= 65535)
-                    {
-                        port = static_cast<std::uint16_t>(pv);
-                    }
-                }
-                return run_ping(host, port, certs_dir, lightweight_flag);
-            }
+            case CliMode::Daemon:
+                return run_daemon(
+                    opts.port, certs_dir,
+                    opts.lightweight || paping::net::TlsContextFactory::is_arm_hardware());
 
-            // [US-23] Auditoria do nivel de encriptacao sem abrir nenhuma conexao de rede
-            if (mode == "--audit-tls")
+            case CliMode::Ping:
+                return run_ping(opts.target, opts.port, certs_dir, opts.lightweight);
+
+            case CliMode::AuditTls:
             {
                 paping::net::TlsConfig server_cfg{certs_dir / "ca.crt", certs_dir / "server.crt",
                                                   certs_dir / "server.key", std::nullopt};
@@ -2001,72 +2053,36 @@ int main(int argc, char *argv[])
                                                   certs_dir / "client.key", std::nullopt};
                 auto server_ctx = paping::net::TlsContextFactory::create_server_context(server_cfg);
                 auto client_ctx = paping::net::TlsContextFactory::create_client_context(client_cfg);
+                if (opts.silent)
+                {
+                    auto s_rep = paping::net::TlsContextFactory::audit_context(server_ctx);
+                    auto c_rep = paping::net::TlsContextFactory::audit_context(client_ctx);
+                    return to_exit_status((s_rep.tls13_only && c_rep.tls13_only)
+                                              ? ExitCode::Success
+                                              : ExitCode::SecurityAuditError);
+                }
                 bool server_ok = audit_tls_or_abort(server_ctx, "Servidor");
                 bool client_ok = audit_tls_or_abort(client_ctx, "Cliente");
-                return (server_ok && client_ok) ? 0 : 1;
+                return to_exit_status((server_ok && client_ok)
+                                          ? ExitCode::Success
+                                          : ExitCode::SecurityAuditError);
             }
 
-            if (mode == "--broadcast")
-            {
+            case CliMode::Broadcast:
                 return run_broadcaster(certs_dir);
+
+            case CliMode::Headless:
+            {
+                std::size_t max_users = (opts.max_users > 0) ? opts.max_users : 20;
+                return run_server("NAS-Storage", opts.port, max_users, certs_dir, "", true);
             }
 
-            // [US-10] Execucao Headless dedicada para NAS (sem std::cin e com auto-aceite)
-            if (mode == "--headless")
+            case CliMode::Server:
             {
-                std::uint16_t port = 8443;
-                if (argc >= 3)
+                if (opts.headless_flag)
                 {
-                    try
-                    {
-                        int pv = std::stoi(argv[2]);
-                        if (pv > 0 && pv <= 65535) port = static_cast<std::uint16_t>(pv);
-                    }
-                    catch (...) {}
-                }
-                std::size_t max_users = 20;
-                if (argc >= 4)
-                {
-                    try
-                    {
-                        int mv = std::stoi(argv[3]);
-                        if (mv > 0) max_users = static_cast<std::size_t>(mv);
-                    }
-                    catch (...) {}
-                }
-                return run_server("NAS-Storage", port, max_users, certs_dir, "", true);
-            }
-
-            if (mode == "--server")
-            {
-                std::uint16_t port = 8443;
-                bool is_headless = false;
-                for (int i = 2; i < argc; ++i)
-                {
-                    std::string arg = argv[i];
-                    if (arg == "--headless" || arg == "--daemon")
-                    {
-                        is_headless = true;
-                    }
-                    else
-                    {
-                        try
-                        {
-                            int pv = std::stoi(arg);
-                            if (pv > 0 && pv <= 65535)
-                            {
-                                port = static_cast<std::uint16_t>(pv);
-                            }
-                        }
-                        catch (...)
-                        {
-                        }
-                    }
-                }
-
-                if (is_headless)
-                {
-                    return run_server("NAS-Storage", port, 20, certs_dir, "", true);
+                    std::size_t max_users = (opts.max_users > 0) ? opts.max_users : 20;
+                    return run_server("NAS-Storage", opts.port, max_users, certs_dir, "", true);
                 }
 
                 std::string nick = read_input("Seu nickname: ");
@@ -2089,45 +2105,27 @@ int main(int argc, char *argv[])
                 {
                 }
 
-                return run_server(nick, port, max_users, certs_dir, quick_msg, false);
+                return run_server(nick, opts.port, max_users, certs_dir, quick_msg, false);
             }
 
-            if (mode == "--client")
+            case CliMode::Client:
             {
-                if (argc < 3)
-                {
-                    std::cerr << "[ERRO] Host ou Alias obrigatorio."
-                              << " Ex: paping --client Lap 8443 ou paping --client 192.168.1.10 8443"
-                              << std::endl;
-                    return 1;
-                }
                 // [US-03] Resolucao de Alias para o IP correspondente via aliases.json
-                std::string raw_host = argv[2];
-                std::string host = paping::common::resolve_alias_or_ip(raw_host);
+                std::string host = paping::common::resolve_alias_or_ip(opts.target, "aliases.json", opts.silent);
 
-                std::uint16_t port = 8443;
-                if (argc >= 4)
-                {
-                    int pv = std::stoi(argv[3]);
-                    if (pv > 0 && pv <= 65535)
-                    {
-                        port = static_cast<std::uint16_t>(pv);
-                    }
-                }
                 std::string nick = read_input("Seu nickname: ");
                 if (nick.empty())
                     nick = "Usuario";
 
                 std::string quick_msg = read_input("Mensagem rapida (Enter vazio): ");
 
-                return run_client(nick, host, port, certs_dir, quick_msg);
+                return run_client(nick, host, opts.port, certs_dir, quick_msg);
             }
 
-            if (!silent_flag)
-            {
-                std::cerr << "[ERRO] Opcao desconhecida: " << mode << std::endl;
-            }
-            return 1;
+            case CliMode::Help:
+            case CliMode::ValidateJson:
+            case CliMode::Interactive:
+                break;
         }
 
         // === Modo interativo — Menu principal ===
@@ -2202,18 +2200,18 @@ int main(int argc, char *argv[])
         if (choice == "0" || choice.empty())
         {
             std::cout << "Ate mais!" << std::endl;
-            return 0;
+            return to_exit_status(ExitCode::Success);
         }
 
         std::cerr << "[ERRO] Opcao invalida." << std::endl;
-        return 1;
+        return to_exit_status(ExitCode::CliOrValidationError);
     }
     catch (const std::exception &e)
     {
-        if (!silent_flag)
+        if (!opts.silent)
         {
             std::cerr << "[ERRO] Excecao: " << e.what() << std::endl;
         }
-        return 1;
+        return to_exit_status(ExitCode::NetworkOrTlsError);
     }
 }
