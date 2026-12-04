@@ -87,6 +87,25 @@ static void clear_current_line()
     std::cout << "\r\033[K" << std::flush;
 }
 
+// [US-05 KAN-9] Limpa toda a tela e o historico visivel (scrollback) do terminal apos leitura
+static void clear_terminal_screen()
+{
+    std::cout << "\033[3J\033[2J\033[H" << std::flush;
+    std::cout << "[*] Tela limpa (nenhum historico gravado em disco)." << std::endl;
+    std::cout << "> " << std::flush;
+}
+
+// [US-05 KAN-8] Bloqueia gravacao de log/historico no OS para a sessao do processo
+static void block_os_history_logging() noexcept
+{
+#ifndef _WIN32
+    setenv("HISTFILE", "/dev/null", 1);
+    setenv("HISTSIZE", "0", 1);
+    setenv("LESSHISTFILE", "/dev/null", 1);
+    setenv("RLWRAP_HOME", "/dev/null", 1);
+#endif
+}
+
 // Exibe mensagem de chat interrompendo o prompt, depois reexibe o "> "
 static void display_message(const std::string &message)
 {
@@ -689,7 +708,7 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
         std::cout << "[*] Servidor ativo na porta " << server.local_port()
                   << " (max " << max_users << " usuarios)" << std::endl;
         std::cout << "[*] Seu nickname: " << admin_nick << std::endl;
-        std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, ou /sair para encerrar."
+        std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, /limpar para limpar tela, ou /sair para encerrar."
                   << std::endl;
         std::cout << "> " << std::flush;
 
@@ -732,6 +751,11 @@ static int run_server(const std::string &admin_nick, std::uint16_t port,
                 running.store(false);
                 file_prompt.cancel();
                 break;
+            }
+            if (line == "/limpar" || line == "/clear")
+            {
+                clear_terminal_screen();
+                continue;
             }
             if (line == "/send" || line.rfind("/send ", 0) == 0)
             {
@@ -962,7 +986,7 @@ static int run_client(const std::string &nickname, const std::string &host,
             clear_current_line();
             std::cout << "[*] Conectado ao servidor (CN: "
                       << peer.common_name << ", " << describe_tls_channel(peer) << ")" << std::endl;
-            std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, ou /sair para encerrar."
+            std::cout << "[*] Digite mensagens, /send <caminho> para enviar arquivo, /limpar para limpar tela, ou /sair para encerrar."
                       << std::endl;
             std::cout << "> " << std::flush;
             client.send(nickname);
@@ -1093,6 +1117,11 @@ static int run_client(const std::string &nickname, const std::string &host,
             running.store(false);
             file_prompt.cancel();
             break;
+        }
+        if (line == "/limpar" || line == "/clear")
+        {
+            clear_terminal_screen();
+            continue;
         }
         if (line == "/send" || line.rfind("/send ", 0) == 0)
         {
@@ -1950,6 +1979,7 @@ static int run_persistent_tunnel(const std::string &raw_target,
 // === MAIN — Argparse CLI (US-04) + Menu interativo ===
 int main(int argc, char *argv[])
 {
+    block_os_history_logging();
     enable_ansi_support();
 
     using paping::common::CliMode;

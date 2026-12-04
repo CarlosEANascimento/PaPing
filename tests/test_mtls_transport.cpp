@@ -3079,3 +3079,205 @@ TEST_F(MtlsTransportTest, Test_US16_SimulatedDropDuringChatAndJson_ServerRemains
     io_ctx.stop();
     if (runner.joinable()) runner.join();
 }
+
+// =============================================================================
+// [US-05 KAN-8] Bloquear log ou gravacao de historico no OS
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US05_NoOsHistoryOrLogFilesCreated) {
+    namespace fs = std::filesystem;
+    fs::path project_root = certs_dir.parent_path().parent_path().parent_path();
+    ASSERT_TRUE(fs::exists(project_root / "src" / "main.cpp"));
+
+    // Garante que nenhum codigo de producao cria arquivos de log/historico de conversas no OS
+    const std::vector<std::string> forbidden_log_tokens = {
+        "std::ofstream", "chat.log", "history.txt", ".bash_history", ".zsh_history"
+    };
+
+    for (const auto& dir : {project_root / "src", project_root / "include"}) {
+        for (const auto& entry : fs::recursive_directory_iterator(dir)) {
+            if (!entry.is_regular_file()) continue;
+            auto ext = entry.path().extension().string();
+            if (ext != ".cpp" && ext != ".hpp" && ext != ".h") continue;
+
+            std::ifstream ifs(entry.path(), std::ios::binary);
+            std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            for (const auto& token : forbidden_log_tokens) {
+                EXPECT_EQ(content.find(token), std::string::npos)
+                    << "Gravacao de log/historico suspeita ('" << token << "') em " << entry.path().string();
+            }
+        }
+    }
+}
+
+// =============================================================================
+// [US-07 KAN-15] Fluxo bidirecional simultaneo sem perda de dados
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US07_BidirectionalFlow_NoDataLoss) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    const std::uint16_t port = server.local_port();
+
+    constexpr int kMsgsPerDirection = 50;
+    std::mutex srv_mtx, cli_mtx;
+    std::condition_variable srv_cv, cli_cv;
+    std::vector<std::string> srv_received;
+    std::vector<std::string> cli_received;
+    std::shared_ptr<paping::net::TlsSession> server_session;
+
+    std::promise<bool> srv_ready;
+    auto fut_srv_ready = srv_ready.get_future();
+
+    server.set_on_peer_connected([&](std::shared_ptr<paping::net::TlsSession> s, const paping::net::PeerInfo&) {
+        std::lock_guard<std::mutex> lk(srv_mtx);
+        server_session = std::move(s);
+        srv_ready.set_value(true);
+    });
+    server.set_on_data_received([&](std::shared_ptr<paping::net::TlsSession>, const std::vector<std::uint8_t>& d) {
+        std::lock_guard<std::mutex> lk(srv_mtx);
+        srv_received.emplace_back(d.begin(), d.end());
+        srv_cv.notify_all();
+    });
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    std::promise<bool> cli_ready;
+    auto fut_cli_ready = cli_ready.get_future();
+    client.set_on_connected([&](const paping::net::PeerInfo&) { cli_ready.set_value(true); });
+    client.set_on_data_received([&](const std::vector<std::uint8_t>& d) {
+        std::lock_guard<std::mutex> lk(cli_mtx);
+        cli_received.emplace_back(d.begin(), d.end());
+        cli_cv.notify_all();
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(fut_srv_ready.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(fut_cli_ready.wait_for(3s), std::future_status::ready);
+
+    // Dispara 50 mensagens simultaneamente nas duas direcoes (full-duplex)
+    std::thread cli_sender([&]() {
+        for (int i = 0; i < kMsgsPerDirection; ++i) {
+            client.send("C2S-" + std::to_string(i));
+        }
+    });
+    std::thread srv_sender([&]() {
+        for (int i = 0; i < kMsgsPerDirection; ++i) {
+            server_session->send("S2C-" + std::to_string(i));
+        }
+    });
+    cli_sender.join();
+    srv_sender.join();
+
+    {
+        std::unique_lock<std::mutex> lk(srv_mtx);
+        ASSERT_TRUE(srv_cv.wait_for(lk, 5s, [&]() { return static_cast<int>(srv_received.size()) == kMsgsPerDirection; }));
+    }
+    {
+        std::unique_lock<std::mutex> lk(cli_mtx);
+        ASSERT_TRUE(cli_cv.wait_for(lk, 5s, [&]() { return static_cast<int>(cli_received.size()) == kMsgsPerDirection; }));
+    }
+
+    for (int i = 0; i < kMsgsPerDirection; ++i) {
+        EXPECT_EQ(srv_received[static_cast<std::size_t>(i)], "C2S-" + std::to_string(i));
+        EXPECT_EQ(cli_received[static_cast<std::size_t>(i)], "S2C-" + std::to_string(i));
+    }
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
+
+// =============================================================================
+// [US-09 KAN-12] Otimizacao de tempo de resposta do socket (TCP_NODELAY < 100ms)
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US09_SocketTcpNoDelay_LowLatencyResponse) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    const std::uint16_t port = server.local_port();
+
+    server.set_on_data_received([](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& d) {
+        session->send(d.data(), d.size());
+    });
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    std::promise<bool> connected;
+    auto fut_conn = connected.get_future();
+    std::promise<bool> pong;
+    auto fut_pong = pong.get_future();
+
+    client.set_on_connected([&](const paping::net::PeerInfo&) { connected.set_value(true); });
+    client.set_on_data_received([&](const std::vector<std::uint8_t>&) { pong.set_value(true); });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+    ASSERT_EQ(fut_conn.wait_for(3s), std::future_status::ready);
+
+    // Confirma TCP_NODELAY ativo no socket para eliminar atraso do algoritmo de Nagle
+    boost::asio::ip::tcp::no_delay nodelay_opt(false);
+    boost::system::error_code ec;
+    client.session()->lowest_layer().get_option(nodelay_opt, ec);
+    ASSERT_FALSE(ec);
+    EXPECT_TRUE(nodelay_opt.value());
+
+    auto t0 = std::chrono::steady_clock::now();
+    client.send("LATENCY_PING");
+    ASSERT_EQ(fut_pong.wait_for(3s), std::future_status::ready);
+    auto rtt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(rtt_ms, 100);
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
+
+// =============================================================================
+// [US-12 KAN-13 / KAN-14] Tratamento de timeout e perda de pacote em rede roteada
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US12_PacketLossAndTimeout_HandledGracefully) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    // Abre socket TCP que aceita fila pendente mas nunca completa handshake (simula rota com perda/blackhole)
+    boost::asio::ip::tcp::acceptor silent_acceptor(
+        io_ctx, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+    const std::uint16_t port = silent_acceptor.local_endpoint().port();
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    std::promise<boost::system::error_code> timeout_promise;
+    auto timeout_future = timeout_promise.get_future();
+    std::atomic<bool> failed_once{false};
+
+    client.set_on_handshake_failed([&](const boost::system::error_code& ec, const boost::asio::ip::tcp::endpoint&) {
+        if (!failed_once.exchange(true)) {
+            timeout_promise.set_value(ec);
+        }
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port, 250ms);
+
+    ASSERT_EQ(timeout_future.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(timeout_future.get(), boost::asio::error::timed_out);
+    EXPECT_FALSE(client.is_connected());
+
+    boost::system::error_code ec;
+    silent_acceptor.close(ec);
+    client.disconnect();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
