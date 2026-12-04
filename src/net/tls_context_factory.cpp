@@ -116,6 +116,17 @@ namespace paping::net {
             if (SSL_CTX_set_ciphersuites(native_ctx, TLS13_ALLOWED_CIPHERSUITES) != 1) {
                 throw std::runtime_error("[PKI] Falha ao configurar as cipher suites TLS 1.3 permitidas.");
             }
+            // [US-20] Habilita cache de sessoes TLS 1.3 (Session Tickets / PSK) para eliminar overhead pos-1a conexao
+            if (is_server) {
+                SSL_CTX_set_session_cache_mode(native_ctx, SSL_SESS_CACHE_SERVER);
+            }
+        }
+        if (is_server) {
+            // Obrigatorio no OpenSSL quando mTLS (SSL_VERIFY_PEER) esta ativo para permitir Session Resumption
+            static const unsigned char kSessionIdCtx[] = "paping_mtls_v1";
+            SSL_CTX_set_session_id_context(native_ctx, kSessionIdCtx, sizeof(kSessionIdCtx) - 1);
+        } else {
+            SSL_CTX_set_session_cache_mode(native_ctx, SSL_SESS_CACHE_CLIENT);
         }
     }
 

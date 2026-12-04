@@ -68,3 +68,6 @@ Testing/
 .cache/
 tests/fixtures/
 Downloads/
+
+# Guias locais de apresentacao
+GUIA_APRESENTACAO_PROFESSOR.pdf

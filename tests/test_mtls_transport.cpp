@@ -15,10 +15,13 @@
 #include <cctype>
 #include <algorithm>
 #include <iterator>
+#include <cmath>
 #include <openssl/ssl.h>
 #include <paping/common/memory_utils.hpp>
 #include <paping/common/alias_resolver.hpp>
+#include <paping/common/cli_parser.hpp>
 #include <paping/common/json_payload.hpp>
+#include <paping/common/stdin_reader.hpp>
 #include <paping/net/file_transfer.hpp>
 #include <paping/net/tls_context_factory.hpp>
 #include <paping/net/tls_session.hpp>
@@ -1187,7 +1190,7 @@ TEST_F(MtlsTransportTest, Test_US16_TcpRst_HandledGracefullyAndLogsStoppedByte) 
     paping::net::TlsClient client1(io_ctx, client_ssl);
     std::atomic<bool> rst_injected{false};
 
-    client1.set_on_connected([&client1, &src_file, &rst_injected, chunk_sz](const paping::net::PeerInfo& /*info*/) {
+    client1.set_on_connected([&client1, &src_file, &rst_injected](const paping::net::PeerInfo& /*info*/) {
         std::string err;
         // Injeta um TCP RST genuino (SO_LINGER l_onoff=1, l_linger=0) no 4o chunk para simular cabo removido!
         auto rst_mutator = [&client1, &rst_injected](std::uint32_t chunk_index, std::uint32_t /*attempt*/, std::vector<std::uint8_t>& /*frame*/) {
@@ -1216,7 +1219,7 @@ TEST_F(MtlsTransportTest, Test_US16_TcpRst_HandledGracefullyAndLogsStoppedByte) 
 
     // 2. Reconecta com novo cliente e retoma do byte exato onde parou ate concluir sem corromper o dataset
     paping::net::TlsClient client2(io_ctx, client_ssl);
-    client2.set_on_connected([&client2, &src_file, chunk_sz, stopped_byte](const paping::net::PeerInfo& /*info*/) {
+    client2.set_on_connected([&client2, &src_file, stopped_byte](const paping::net::PeerInfo& /*info*/) {
         std::string err;
         bool ok = paping::net::async_send_file(client2.session(), src_file, err, {}, chunk_sz, stopped_byte);
         EXPECT_TRUE(ok) << err;
@@ -2476,3 +2479,603 @@ TEST_F(MtlsTransportTest, Test_US04_StructuredJsonPayload_OverMtls_HappyAndSadPa
 }
 
 
+
+// =============================================================================
+// [US-21] Leitura da entrada padrao STDIN (KAN-52) e Exit Codes (KAN-53)
+// =============================================================================
+TEST(US21_StdinAndExitCodeTest, Test_US21_StdinReader_And_ExitCodes) {
+    using namespace paping::common;
+
+    // 1. Leitura completa ate EOF com remocao opcional de quebra de linha final
+    std::istringstream iss_ok("{\"agent_id\":\"cli-1\",\"type\":\"ping\",\"payload\":1}\r\n");
+    auto res_ok = read_stdin_all(iss_ok, DEFAULT_STDIN_MAX_BYTES, true);
+    ASSERT_TRUE(res_ok.ok) << res_ok.error_message;
+    EXPECT_TRUE(res_ok.eof_reached);
+    EXPECT_FALSE(res_ok.truncated);
+    EXPECT_EQ(res_ok.data, "{\"agent_id\":\"cli-1\",\"type\":\"ping\",\"payload\":1}");
+
+    // 2. STDIN vazio retorna erro claro
+    std::istringstream iss_empty("");
+    auto res_empty = read_stdin_all(iss_empty, DEFAULT_STDIN_MAX_BYTES, false);
+    EXPECT_FALSE(res_empty.ok);
+    EXPECT_FALSE(res_empty.error_message.empty());
+
+    // 3. Protecao contra estouro de memoria: interrompe quando excede max_bytes
+    std::istringstream iss_big(std::string(5000, 'A'));
+    auto res_big = read_stdin_all(iss_big, 4096, false);
+    EXPECT_FALSE(res_big.ok);
+    EXPECT_TRUE(res_big.truncated);
+
+    // 4. Leitura linha-a-linha normalizando CRLF (usada no tunel persistente)
+    std::istringstream iss_lines("linha1\r\nlinha2\n");
+    std::string line, err;
+    ASSERT_TRUE(read_stdin_line(iss_lines, line, 1024, err));
+    EXPECT_EQ(line, "linha1");
+    ASSERT_TRUE(read_stdin_line(iss_lines, line, 1024, err));
+    EXPECT_EQ(line, "linha2");
+    EXPECT_FALSE(read_stdin_line(iss_lines, line, 1024, err));
+    EXPECT_TRUE(err.empty()); // EOF normal sem erro
+
+    // 5. Padronizacao de ExitCode (0 = sucesso, >0 = erro)
+    EXPECT_EQ(to_exit_status(ExitCode::Success), 0);
+    EXPECT_GT(to_exit_status(ExitCode::NetworkOrTlsError), 0);
+    EXPECT_GT(to_exit_status(ExitCode::CliOrValidationError), 0);
+    EXPECT_GT(to_exit_status(ExitCode::StdinIoError), 0);
+    EXPECT_GT(to_exit_status(ExitCode::SecurityAuditError), 0);
+}
+
+// =============================================================================
+// [US-04 KAN-48] Parser CLI (Argparse) com suporte a modo silencioso (--silent)
+// =============================================================================
+TEST(US04_CliArgparseTest, Test_US04_CliArgparse_And_SilentMode) {
+    using namespace paping::common;
+
+    // 1. Sem argumentos -> Interactive
+    {
+        auto opts = parse_cli_args(std::vector<std::string>{});
+        EXPECT_TRUE(opts.valid);
+        EXPECT_EQ(opts.mode, CliMode::Interactive);
+        EXPECT_FALSE(opts.silent);
+    }
+
+    // 2. --send com flags em ordem variada, --silent/-s e --stdin
+    {
+        auto opts = parse_cli_args({"-s", "--port", "9443", "--send", "--to", "nas-prod", "--stdin", "--strict-json"});
+        EXPECT_TRUE(opts.valid) << opts.error_message;
+        EXPECT_EQ(opts.mode, CliMode::SendJson);
+        EXPECT_TRUE(opts.silent);
+        EXPECT_TRUE(opts.strict_json);
+        EXPECT_EQ(opts.target, "nas-prod");
+        EXPECT_EQ(opts.port, 9443);
+        EXPECT_EQ(opts.data_arg, "-");
+        EXPECT_TRUE(opts.has_data);
+    }
+
+    // 3. --tunnel (US-20) com --silent
+    {
+        auto opts = parse_cli_args({"--tunnel", "--to", "127.0.0.1", "--port", "8443", "--silent"});
+        EXPECT_TRUE(opts.valid) << opts.error_message;
+        EXPECT_EQ(opts.mode, CliMode::Tunnel);
+        EXPECT_EQ(opts.target, "127.0.0.1");
+        EXPECT_EQ(opts.port, 8443);
+        EXPECT_TRUE(opts.silent);
+    }
+
+    // 4. Erros de CLI retornam ExitCode > 0 (CliOrValidationError = 2) e preservam --silent
+    {
+        auto bad_port = parse_cli_args({"--silent", "--send", "--to", "127.0.0.1", "--data", "{}", "--port", "99999"});
+        EXPECT_FALSE(bad_port.valid);
+        EXPECT_TRUE(bad_port.silent);
+        EXPECT_EQ(to_exit_status(bad_port.exit_code), 2);
+
+        auto unknown = parse_cli_args({"--flag-inexistente"});
+        EXPECT_FALSE(unknown.valid);
+        EXPECT_EQ(to_exit_status(unknown.exit_code), 2);
+
+        auto missing_val = parse_cli_args({"--send", "--to"});
+        EXPECT_FALSE(missing_val.valid);
+        EXPECT_EQ(to_exit_status(missing_val.exit_code), 2);
+    }
+}
+
+// =============================================================================
+// [US-20 KAN-54 / KAN-55] Tunel persistente Keep-Alive TCP sem re-handshake
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US20_PersistentTunnel_ZeroExtraHandshakesAndKeepAlive) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    const std::uint16_t port = server.local_port();
+
+    std::atomic<int> server_handshakes{0};
+    std::atomic<bool> server_keepalive{false};
+    server.set_on_peer_connected([&](std::shared_ptr<paping::net::TlsSession> session, const paping::net::PeerInfo&) {
+        ++server_handshakes;
+        server_keepalive.store(session->is_keepalive_enabled());
+    });
+
+    server.set_on_data_received([](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        if (paping::common::is_json_payload_frame(data)) {
+            auto res = paping::common::decode_and_validate_json_frame(data);
+            auto ack = paping::common::make_json_ack_frame(res.valid, res.valid ? "ok" : res.error_message,
+                                                           res.payload.correlation_id, res.error_code);
+            session->send(ack.data(), ack.size());
+        }
+    });
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    std::promise<bool> connected_promise;
+    auto connected_future = connected_promise.get_future();
+
+    std::mutex ack_mtx;
+    std::condition_variable ack_cv;
+    int acks_received = 0;
+
+    client.set_on_connected([&](const paping::net::PeerInfo&) {
+        connected_promise.set_value(true);
+    });
+    client.set_on_data_received([&](const std::vector<std::uint8_t>& data) {
+        if (paping::common::is_json_payload_frame(data)) {
+            auto ack = paping::common::decode_and_validate_json_frame(data);
+            if (ack.valid && ack.payload.document.value("status", "") == "ok") {
+                std::lock_guard<std::mutex> lk(ack_mtx);
+                ++acks_received;
+                ack_cv.notify_all();
+            }
+        }
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(connected_future.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(connected_future.get());
+    ASSERT_TRUE(client.session()->is_keepalive_enabled());
+
+    // Envia 10 payloads seguidos pelo mesmo tunel mTLS persistente (zero novos handshakes!)
+    constexpr int kTotalPayloads = 10;
+    for (int i = 0; i < kTotalPayloads; ++i) {
+        auto parsed = paping::common::parse_and_validate_json(
+            "{\"agent_id\":\"tunnel-agent\",\"type\":\"event\",\"correlation_id\":\"seq-" +
+            std::to_string(i) + "\",\"payload\":" + std::to_string(i) + "}");
+        ASSERT_TRUE(parsed.valid);
+        auto frame = paping::common::encode_json_payload_frame(parsed.payload);
+        client.send(frame.data(), frame.size());
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(ack_mtx);
+        ASSERT_TRUE(ack_cv.wait_for(lk, 5s, [&]() { return acks_received == kTotalPayloads; }));
+    }
+
+    // Prova que apenas 1 conexao/handshake ocorreu para todos os 10 envios e Keep-Alive esta ativo
+    EXPECT_TRUE(server_keepalive.load());
+    EXPECT_EQ(server_handshakes.load(), 1);
+    EXPECT_EQ(acks_received, kTotalPayloads);
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
+
+// =============================================================================
+// [US-20 KAN-55] TLS 1.3 Session Resumption elimina overhead pos-1a conexao
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US20_TLS13_SessionResumption_EliminatesPostFirstOverhead) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    const std::uint16_t port = server.local_port();
+
+    server.set_on_data_received([](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>&) {
+        session->send("PONG");
+    });
+
+    paping::net::TlsClient client(io_ctx, client_ssl);
+
+    // 1a conexao: handshake completo (nao retomada ainda), recebe PONG + NewSessionTicket TLS 1.3
+    std::promise<bool> first_pong;
+    auto fut1 = first_pong.get_future();
+    client.set_on_connected([&client](const paping::net::PeerInfo& info) {
+        EXPECT_FALSE(info.session_resumed);
+        client.send("PING1");
+    });
+    client.set_on_data_received([&first_pong](const std::vector<std::uint8_t>&) {
+        first_pong.set_value(true);
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+    ASSERT_EQ(fut1.wait_for(3s), std::future_status::ready);
+    EXPECT_FALSE(client.was_last_session_resumed());
+
+    // Desconecta (captura o ticket TLS 1.3) e reconecta no mesmo servidor
+    client.disconnect();
+    EXPECT_TRUE(client.has_cached_session());
+
+    std::promise<bool> second_resumed;
+    auto fut2 = second_resumed.get_future();
+    std::promise<bool> second_pong;
+    auto fut2_pong = second_pong.get_future();
+
+    client.set_on_connected([&client, &second_resumed](const paping::net::PeerInfo& info) {
+        second_resumed.set_value(info.session_resumed);
+        client.send("PING2");
+    });
+    client.set_on_data_received([&second_pong](const std::vector<std::uint8_t>&) {
+        second_pong.set_value(true);
+    });
+
+    client.async_connect("127.0.0.1", port);
+    ASSERT_EQ(fut2.wait_for(3s), std::future_status::ready);
+    EXPECT_TRUE(fut2.get()) << "A 2a conexao deveria reutilizar o Session Ticket TLS 1.3";
+    EXPECT_TRUE(client.was_last_session_resumed());
+    ASSERT_EQ(fut2_pong.wait_for(3s), std::future_status::ready);
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}
+
+// =============================================================================
+// [US-15 KAN-45] Validar que nenhum artefato/ruido corrompe os WAVs finais
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US15_WavIntegrity_ZeroArtifactsOrNoise) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us15_wav_clean";
+    fs::path src_dir = temp_root / "src";
+    fs::path dst_dir = temp_root / "dst";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(dst_dir);
+
+    // Constroi um WAV PCM 16-bit estereo 44.1 kHz valido (~350 KB, 2 segundos de senoide 440 Hz)
+    constexpr std::uint16_t kChannels = 2;
+    constexpr std::uint32_t kSampleRate = 44100;
+    constexpr std::uint16_t kBitsPerSample = 16;
+    constexpr std::uint32_t kFrames = 44100 * 2;
+    constexpr std::uint32_t kDataSize = kFrames * kChannels * (kBitsPerSample / 8);
+    constexpr std::uint32_t kRiffSize = 36 + kDataSize;
+
+    auto write_le16 = [](std::vector<std::uint8_t>& buf, std::size_t off, std::uint16_t v) {
+        buf[off] = static_cast<std::uint8_t>(v & 0xFF);
+        buf[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
+    };
+    auto write_le32 = [](std::vector<std::uint8_t>& buf, std::size_t off, std::uint32_t v) {
+        buf[off] = static_cast<std::uint8_t>(v & 0xFF);
+        buf[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
+        buf[off + 2] = static_cast<std::uint8_t>((v >> 16) & 0xFF);
+        buf[off + 3] = static_cast<std::uint8_t>((v >> 24) & 0xFF);
+    };
+
+    std::vector<std::uint8_t> wav(44 + kDataSize);
+    std::memcpy(wav.data(), "RIFF", 4);
+    write_le32(wav, 4, kRiffSize);
+    std::memcpy(wav.data() + 8, "WAVEfmt ", 8);
+    write_le32(wav, 16, 16); // subchunk1 size (PCM)
+    write_le16(wav, 20, 1);  // AudioFormat = 1 (PCM)
+    write_le16(wav, 22, kChannels);
+    write_le32(wav, 24, kSampleRate);
+    write_le32(wav, 28, kSampleRate * kChannels * (kBitsPerSample / 8));
+    write_le16(wav, 32, kChannels * (kBitsPerSample / 8));
+    write_le16(wav, 34, kBitsPerSample);
+    std::memcpy(wav.data() + 36, "data", 4);
+    write_le32(wav, 40, kDataSize);
+
+    std::vector<std::int16_t> expected_samples(kFrames * kChannels);
+    for (std::uint32_t f = 0; f < kFrames; ++f) {
+        double t = static_cast<double>(f) / static_cast<double>(kSampleRate);
+        auto sample = static_cast<std::int16_t>(16000.0 * std::sin(2.0 * 3.141592653589793 * 440.0 * t));
+        expected_samples[f * 2] = sample;
+        expected_samples[f * 2 + 1] = static_cast<std::int16_t>(-sample);
+        write_le16(wav, 44 + static_cast<std::size_t>(f) * 4, static_cast<std::uint16_t>(expected_samples[f * 2]));
+        write_le16(wav, 44 + static_cast<std::size_t>(f) * 4 + 2, static_cast<std::uint16_t>(expected_samples[f * 2 + 1]));
+    }
+
+    fs::path src_wav = src_dir / "master_440hz.wav";
+    {
+        std::ofstream ofs(src_wav, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(wav.data()), static_cast<std::streamsize>(wav.size()));
+    }
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    const std::uint16_t port = server.local_port();
+
+    paping::net::FileReceiver receiver(dst_dir);
+    std::promise<fs::path> saved_promise;
+    auto saved_future = saved_promise.get_future();
+    receiver.set_on_file_completed([&saved_promise](const fs::path& p, std::uint64_t) { saved_promise.set_value(p); });
+    server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        receiver.handle_frame(session, data);
+    });
+
+    // Injeta corrupcao no chunk #2 na 1a tentativa para provar que mesmo sob ruido de rede o WAV final fica 100% puro
+    auto stats = std::make_shared<paping::net::FileTransferStats>();
+    paping::net::TlsClient client(io_ctx, client_ssl);
+    client.set_on_connected([&client, &src_wav, &stats](const paping::net::PeerInfo&) {
+        std::string err;
+        auto mutator = [](std::uint32_t idx, std::uint32_t attempt, std::vector<std::uint8_t>& frame) {
+            if (idx == 2 && attempt == 1 && frame.size() > 30) {
+                frame[25] ^= 0xFF;
+            }
+        };
+        EXPECT_TRUE(paping::net::async_send_file(client.session(), src_wav, err, {}, 64 * 1024, 0, mutator, stats)) << err;
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    client.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(saved_future.wait_for(10s), std::future_status::ready);
+    fs::path out_wav = saved_future.get();
+
+    std::vector<std::uint8_t> final_wav;
+    std::string read_err;
+    ASSERT_TRUE(paping::net::read_binary_file(out_wav, final_wav, read_err)) << read_err;
+    ASSERT_EQ(final_wav.size(), wav.size());
+
+    // Validacao estrutural RIFF/WAVE + comparacao amostra-a-amostra (0 artefatos/ruido)
+    EXPECT_EQ(std::memcmp(final_wav.data(), "RIFF", 4), 0);
+    EXPECT_EQ(std::memcmp(final_wav.data() + 8, "WAVEfmt ", 8), 0);
+    EXPECT_EQ(std::memcmp(final_wav.data() + 36, "data", 4), 0);
+
+    int max_sample_diff = 0;
+    for (std::size_t i = 0; i < expected_samples.size(); ++i) {
+        std::uint16_t raw_u16 = static_cast<std::uint16_t>(final_wav[44 + i * 2]) |
+                                (static_cast<std::uint16_t>(final_wav[44 + i * 2 + 1]) << 8);
+        auto got_sample = static_cast<std::int16_t>(raw_u16);
+        int diff = std::abs(static_cast<int>(got_sample) - static_cast<int>(expected_samples[i]));
+        if (diff > max_sample_diff) {
+            max_sample_diff = diff;
+        }
+    }
+    EXPECT_EQ(max_sample_diff, 0) << "Detectado ruido/artefato nas amostras PCM do WAV final";
+    EXPECT_EQ(stats->chunks_retransmitted, 1u);
+    EXPECT_TRUE(receiver.last_hash_verified());
+
+    client.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// =============================================================================
+// [US-16 KAN-47] Multiplas quedas simuladas de rede em sequencia + retomada total
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US16_MultipleSimulatedNetworkDrops_ResumeToCompletion) {
+    namespace fs = std::filesystem;
+    fs::path temp_root = fs::temp_directory_path() / "paping_test_us16_multi_drop";
+    fs::path src_dir = temp_root / "src";
+    fs::path dst_dir = temp_root / "dst";
+    fs::remove_all(temp_root);
+    fs::create_directories(src_dir);
+    fs::create_directories(dst_dir);
+
+    constexpr std::size_t kChunkSz = 32 * 1024;
+    constexpr std::size_t kTotalSz = 10 * kChunkSz; // 320 KB (10 chunks)
+    std::vector<std::uint8_t> expected(kTotalSz);
+    for (std::size_t i = 0; i < kTotalSz; ++i) {
+        expected[i] = static_cast<std::uint8_t>((i * 61 + 17) & 0xFF);
+    }
+    fs::path src_file = src_dir / "multi_queda.bin";
+    {
+        std::ofstream ofs(src_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(expected.data()), static_cast<std::streamsize>(expected.size()));
+    }
+
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    const std::uint16_t port = server.local_port();
+
+    paping::net::FileReceiver receiver(dst_dir);
+    std::mutex rst_mtx;
+    std::condition_variable rst_cv;
+    std::vector<std::uint64_t> stop_points;
+
+    std::promise<fs::path> completed_promise;
+    auto completed_future = completed_promise.get_future();
+
+    receiver.set_on_file_completed([&completed_promise](const fs::path& p, std::uint64_t) {
+        completed_promise.set_value(p);
+    });
+    server.set_on_data_received([&receiver](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        receiver.handle_frame(session, data);
+    });
+    server.set_on_peer_interrupted([&](std::shared_ptr<paping::net::TlsSession>, const boost::system::error_code& ec, const std::string&) {
+        std::uint64_t stopped = receiver.handle_tcp_rst_interruption(ec);
+        std::lock_guard<std::mutex> lk(rst_mtx);
+        stop_points.push_back(stopped);
+        rst_cv.notify_all();
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+
+    // Queda #1: derruba no chunk #2 (64 KB)
+    paping::net::TlsClient c1(io_ctx, client_ssl);
+    std::atomic<bool> drop1{false};
+    c1.set_on_connected([&](const paping::net::PeerInfo&) {
+        std::string err;
+        auto mut = [&](std::uint32_t idx, std::uint32_t, std::vector<std::uint8_t>&) {
+            if (idx == 2 && !drop1.exchange(true)) {
+                if (auto s = c1.session()) {
+                    boost::system::error_code ec;
+                    s->lowest_layer().set_option(boost::asio::socket_base::linger(true, 0), ec);
+                    s->lowest_layer().close(ec);
+                }
+            }
+        };
+        (void)paping::net::async_send_file(c1.session(), src_file, err, {}, kChunkSz, 0, mut);
+    });
+    c1.async_connect("127.0.0.1", port);
+    {
+        std::unique_lock<std::mutex> lk(rst_mtx);
+        ASSERT_TRUE(rst_cv.wait_for(lk, 5s, [&]() { return stop_points.size() >= 1; }));
+    }
+    const std::uint64_t stop1 = stop_points[0];
+    EXPECT_EQ(stop1, 2 * kChunkSz);
+
+    // Queda #2: retoma de stop1 e derruba de novo no chunk #6 (192 KB)
+    paping::net::TlsClient c2(io_ctx, client_ssl);
+    std::atomic<bool> drop2{false};
+    c2.set_on_connected([&](const paping::net::PeerInfo&) {
+        std::string err;
+        auto mut = [&](std::uint32_t idx, std::uint32_t, std::vector<std::uint8_t>&) {
+            if (idx == 6 && !drop2.exchange(true)) {
+                if (auto s = c2.session()) {
+                    boost::system::error_code ec;
+                    s->lowest_layer().set_option(boost::asio::socket_base::linger(true, 0), ec);
+                    s->lowest_layer().close(ec);
+                }
+            }
+        };
+        (void)paping::net::async_send_file(c2.session(), src_file, err, {}, kChunkSz, stop1, mut);
+    });
+    c2.async_connect("127.0.0.1", port);
+    {
+        std::unique_lock<std::mutex> lk(rst_mtx);
+        ASSERT_TRUE(rst_cv.wait_for(lk, 5s, [&]() { return stop_points.size() >= 2; }));
+    }
+    const std::uint64_t stop2 = stop_points[1];
+    EXPECT_EQ(stop2, 6 * kChunkSz);
+
+    // Retomada #3: conclui ate 100% com verificacao MD5/SHA256
+    paping::net::TlsClient c3(io_ctx, client_ssl);
+    c3.set_on_connected([&](const paping::net::PeerInfo&) {
+        std::string err;
+        EXPECT_TRUE(paping::net::async_send_file(c3.session(), src_file, err, {}, kChunkSz, stop2)) << err;
+    });
+    c3.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(completed_future.wait_for(5s), std::future_status::ready);
+    fs::path final_file = completed_future.get();
+
+    std::vector<std::uint8_t> final_bytes;
+    std::string read_err;
+    ASSERT_TRUE(paping::net::read_binary_file(final_file, final_bytes, read_err)) << read_err;
+    EXPECT_EQ(final_bytes, expected);
+    EXPECT_TRUE(receiver.last_hash_verified());
+    EXPECT_TRUE(server.is_listening());
+
+    c1.disconnect();
+    c2.disconnect();
+    c3.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+    fs::remove_all(temp_root);
+}
+
+// =============================================================================
+// [US-16 KAN-47] Queda simulada de um peer durante chat/JSON sem afetar outros peers
+// =============================================================================
+TEST_F(MtlsTransportTest, Test_US16_SimulatedDropDuringChatAndJson_ServerRemainsHealthy) {
+    boost::asio::io_context io_ctx;
+    paping::net::TlsConfig server_cfg{ca_cert, server_cert, server_key, std::nullopt};
+    paping::net::TlsConfig client_cfg{ca_cert, client_cert, client_key, std::nullopt};
+    auto server_ssl = paping::net::TlsContextFactory::create_server_context(server_cfg);
+    auto client_ssl = paping::net::TlsContextFactory::create_client_context(client_cfg);
+
+    paping::net::TlsServer server(io_ctx, server_ssl, 0);
+    server.start();
+    const std::uint16_t port = server.local_port();
+
+    std::promise<bool> rst_detected;
+    auto fut_rst = rst_detected.get_future();
+    std::atomic<bool> rst_once{false};
+
+    server.set_on_peer_interrupted([&](std::shared_ptr<paping::net::TlsSession>, const boost::system::error_code&, const std::string&) {
+        if (!rst_once.exchange(true)) {
+            rst_detected.set_value(true);
+        }
+    });
+    server.set_on_data_received([](std::shared_ptr<paping::net::TlsSession> session, const std::vector<std::uint8_t>& data) {
+        if (paping::common::is_json_payload_frame(data)) {
+            auto ack = paping::common::make_json_ack_frame(true, "entregue");
+            session->send(ack.data(), ack.size());
+        } else {
+            session->send("ECHO:" + std::string(data.begin(), data.end()));
+        }
+    });
+
+    // Peer saudavel conecta primeiro
+    paping::net::TlsClient healthy(io_ctx, client_ssl);
+    std::promise<bool> healthy_ready;
+    auto fut_healthy_ready = healthy_ready.get_future();
+    std::promise<std::string> healthy_echo;
+    auto fut_healthy_echo = healthy_echo.get_future();
+
+    healthy.set_on_connected([&](const paping::net::PeerInfo&) { healthy_ready.set_value(true); });
+    healthy.set_on_data_received([&](const std::vector<std::uint8_t>& d) {
+        healthy_echo.set_value(std::string(d.begin(), d.end()));
+    });
+
+    // Peer que sofrera queda abrupta no meio da sessao
+    paping::net::TlsClient dropping(io_ctx, client_ssl);
+    std::promise<bool> drop_ready;
+    auto fut_drop_ready = drop_ready.get_future();
+    std::promise<bool> drop_echoed;
+    auto fut_drop_echoed = drop_echoed.get_future();
+    dropping.set_on_connected([&](const paping::net::PeerInfo&) {
+        drop_ready.set_value(true);
+        dropping.send("MSG_ANTES_DA_QUEDA");
+    });
+    dropping.set_on_data_received([&](const std::vector<std::uint8_t>&) {
+        drop_echoed.set_value(true);
+    });
+
+    std::thread runner([&io_ctx]() { io_ctx.run(); });
+    healthy.async_connect("127.0.0.1", port);
+    dropping.async_connect("127.0.0.1", port);
+
+    ASSERT_EQ(fut_healthy_ready.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(fut_drop_ready.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(fut_drop_echoed.wait_for(3s), std::future_status::ready);
+
+    // Simula queda fisica (TCP RST) do segundo peer
+    {
+        boost::system::error_code ec;
+        dropping.session()->lowest_layer().set_option(boost::asio::socket_base::linger(true, 0), ec);
+        dropping.session()->lowest_layer().close(ec);
+    }
+
+    ASSERT_EQ(fut_rst.wait_for(3s), std::future_status::ready);
+    EXPECT_TRUE(server.is_listening());
+
+    // Peer saudavel continua comunicando normalmente apos a queda do outro peer
+    healthy.send("AINDA_ATIVO");
+    ASSERT_EQ(fut_healthy_echo.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(fut_healthy_echo.get(), "ECHO:AINDA_ATIVO");
+
+    dropping.disconnect();
+    healthy.disconnect();
+    server.stop();
+    io_ctx.stop();
+    if (runner.joinable()) runner.join();
+}

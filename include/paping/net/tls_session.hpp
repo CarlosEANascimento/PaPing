@@ -29,6 +29,7 @@ namespace paping::net {
         std::string common_name;
         std::string tls_version;  // [US-23] Versao do protocolo negociada (ex: "TLSv1.3")
         std::string cipher_suite; // [US-23] Cipher suite negociada (ex: "TLS_AES_256_GCM_SHA384")
+        bool session_resumed{false}; // [US-20] true se o handshake usou TLS 1.3 Session Resumption (PSK)
     };
 
     class TlsSession : public std::enable_shared_from_this<TlsSession> {
@@ -84,6 +85,31 @@ namespace paping::net {
          * @brief [US-13] Retorna o nome do cipher suite TLS 1.3 negociado (ex: TLS_CHACHA20_POLY1305_SHA256).
          */
         [[nodiscard]] std::string negotiated_cipher() const;
+
+        /**
+         * @brief [US-20] Indica se SO_KEEPALIVE TCP esta ativo no socket desta sessao.
+         */
+        [[nodiscard]] bool is_keepalive_enabled() const noexcept;
+
+        /**
+         * @brief [US-20] Indica se esta sessao TLS 1.3 foi retomada via PSK/Session Ticket (zero re-negociacao completa).
+         */
+        [[nodiscard]] bool was_session_resumed() const noexcept;
+
+        /**
+         * @brief [US-20] Aplica uma sessao TLS previa (SSL_SESSION*) antes do handshake cliente para resumption.
+         */
+        bool apply_resumable_session(SSL_SESSION* tls_session) noexcept;
+
+        /**
+         * @brief [US-20] Exporta (com incremento de refcount via SSL_get1_session) a sessao TLS atual para reuso futuro.
+         */
+        [[nodiscard]] SSL_SESSION* export_resumable_session() const noexcept;
+
+        /**
+         * @brief [US-20] Acesso controlado ao SSL* nativo (ex: associacao de ex_data para NewSessionTicket).
+         */
+        [[nodiscard]] SSL* native_ssl_handle() noexcept { return stream_.native_handle(); }
 
         void set_on_connected(ConnectedCallback cb) {
             std::lock_guard<std::mutex> lk(callbacks_mtx_);
